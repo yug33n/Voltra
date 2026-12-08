@@ -1,0 +1,12 @@
+[package]
+name = "voltra-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+voltra-core = { path = "../voltra-core" }
+
+[lints]
+workspace = true

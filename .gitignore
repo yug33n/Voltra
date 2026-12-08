@@ -1,0 +1,9 @@
+/target/
+/docs/
+/THIRD_PARTY_NOTICES.md
+
+# Local build and IDE files
+*.user
+*.suo
+.vs/
+.vscode/
