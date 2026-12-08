@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/voltra-core",
+    "crates/voltra-hid",
     "crates/voltra-platform",
     "crates/voltra-storage",
     "crates/voltra-app",
