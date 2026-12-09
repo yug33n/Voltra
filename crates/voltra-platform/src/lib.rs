@@ -1,5 +1,6 @@
 //! Platform boundary for Windows integration.
 
+use std::time::{Duration, Instant};
 use voltra_core::{Device, DeviceEvent, DeviceManager};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,6 +38,79 @@ impl<S: DeviceSource> DeviceMonitor<S> {
 
     pub fn source_mut(&mut self) -> &mut S {
         &mut self.source
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PollingPolicy {
+    pub interval: Duration,
+    pub retry_initial: Duration,
+    pub retry_max: Duration,
+}
+
+impl PollingPolicy {
+    pub fn new(interval: Duration) -> Self {
+        Self {
+            interval: interval.max(Duration::from_secs(1)),
+            retry_initial: Duration::from_secs(5),
+            retry_max: Duration::from_secs(60),
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum PollOutcome {
+    NotDue,
+    Refreshed(Vec<DeviceEvent>),
+    Failed(PlatformError),
+}
+
+pub struct DevicePoller<S> {
+    monitor: DeviceMonitor<S>,
+    policy: PollingPolicy,
+    current_retry: Duration,
+    next_poll: Instant,
+}
+
+impl<S: DeviceSource> DevicePoller<S> {
+    pub fn new(source: S, policy: PollingPolicy, now: Instant) -> Self {
+        let current_retry = policy.retry_initial.min(policy.retry_max);
+        Self {
+            monitor: DeviceMonitor::new(source),
+            policy,
+            current_retry,
+            next_poll: now,
+        }
+    }
+
+    pub fn poll(&mut self, now: Instant) -> PollOutcome {
+        if now < self.next_poll {
+            return PollOutcome::NotDue;
+        }
+
+        match self.monitor.refresh() {
+            Ok(events) => {
+                self.current_retry = self.policy.retry_initial.min(self.policy.retry_max);
+                self.next_poll = now + self.policy.interval;
+                PollOutcome::Refreshed(events)
+            }
+            Err(error) => {
+                self.next_poll = now + self.current_retry;
+                self.current_retry = self
+                    .current_retry
+                    .saturating_mul(2)
+                    .min(self.policy.retry_max);
+                PollOutcome::Failed(error)
+            }
+        }
+    }
+
+    pub fn devices(&self) -> impl Iterator<Item = &Device> {
+        self.monitor.devices()
+    }
+
+    pub fn next_poll_in(&self, now: Instant) -> Duration {
+        self.next_poll.saturating_duration_since(now)
     }
 }
 
@@ -224,5 +298,63 @@ mod tests {
                 .and_then(|item| item.battery.level.percentage()),
             Some(42)
         );
+    }
+
+    #[test]
+    fn poller_respects_interval_after_success() {
+        let start = Instant::now();
+        let source = SequenceSource {
+            snapshots: [Ok(vec![device(80)]), Ok(vec![device(79)])].into(),
+        };
+        let policy = PollingPolicy::new(Duration::from_secs(30));
+        let mut poller = DevicePoller::new(source, policy, start);
+
+        assert!(matches!(poller.poll(start), PollOutcome::Refreshed(_)));
+        assert_eq!(
+            poller.poll(start + Duration::from_secs(29)),
+            PollOutcome::NotDue
+        );
+        assert!(matches!(
+            poller.poll(start + Duration::from_secs(30)),
+            PollOutcome::Refreshed(_)
+        ));
+    }
+
+    #[test]
+    fn poller_backs_off_after_temporary_errors() {
+        let start = Instant::now();
+        let source = SequenceSource {
+            snapshots: [
+                Err(PlatformError::AccessDenied),
+                Err(PlatformError::NotAvailable),
+                Ok(vec![device(50)]),
+            ]
+            .into(),
+        };
+        let policy = PollingPolicy::new(Duration::from_secs(60));
+        let mut poller = DevicePoller::new(source, policy, start);
+
+        assert_eq!(
+            poller.poll(start),
+            PollOutcome::Failed(PlatformError::AccessDenied)
+        );
+        assert_eq!(poller.next_poll_in(start), Duration::from_secs(5));
+        assert_eq!(
+            poller.poll(start + Duration::from_secs(4)),
+            PollOutcome::NotDue
+        );
+        assert_eq!(
+            poller.poll(start + Duration::from_secs(5)),
+            PollOutcome::Failed(PlatformError::NotAvailable)
+        );
+        assert_eq!(
+            poller.next_poll_in(start + Duration::from_secs(5)),
+            Duration::from_secs(10)
+        );
+        assert!(matches!(
+            poller.poll(start + Duration::from_secs(15)),
+            PollOutcome::Refreshed(_)
+        ));
+        assert_eq!(poller.devices().count(), 1);
     }
 }

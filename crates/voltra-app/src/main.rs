@@ -1,4 +1,5 @@
-use voltra_platform::DeviceMonitor;
+use std::time::{Duration, Instant};
+use voltra_platform::{DevicePoller, PollOutcome, PollingPolicy};
 use voltra_storage::AppSettings;
 
 #[cfg(not(windows))]
@@ -18,20 +19,27 @@ fn main() {
     #[cfg(not(windows))]
     let source = UnavailableDeviceSource;
 
-    let mut monitor = DeviceMonitor::new(source);
-    let events = match monitor.refresh() {
-        Ok(events) => events,
-        Err(error) => {
+    let now = Instant::now();
+    let policy = PollingPolicy::new(Duration::from_secs(u64::from(
+        settings.poll_interval_seconds,
+    )));
+    let mut poller = DevicePoller::new(source, policy, now);
+    match poller.poll(now) {
+        PollOutcome::Refreshed(events) => println!("device events: {events:?}"),
+        PollOutcome::Failed(error) => {
             eprintln!("device source is not available: {error:?}");
-            Vec::new()
         }
-    };
+        PollOutcome::NotDue => {}
+    }
 
     println!("Voltra {} foundation started", env!("CARGO_PKG_VERSION"));
     println!("display mode: {}", settings.display_mode);
-    println!("device events: {events:?}");
-    println!("system devices found: {}", monitor.devices().count());
-    for device in monitor.devices() {
+    println!("system devices found: {}", poller.devices().count());
+    println!(
+        "next battery poll in: {}s",
+        poller.next_poll_in(now).as_secs()
+    );
+    for device in poller.devices() {
         println!(
             "  {}: {}% charging={} full={}",
             device.display_name(),
