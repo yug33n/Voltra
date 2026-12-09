@@ -6,6 +6,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+voltra-core = { path = "../voltra-core" }
+voltra-platform = { path = "../voltra-platform" }
 
 [lints]
 workspace = true

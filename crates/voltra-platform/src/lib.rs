@@ -28,7 +28,17 @@ impl<A, B> CompositeDeviceSource<A, B> {
 impl<A: DeviceSource, B: DeviceSource> DeviceSource for CompositeDeviceSource<A, B> {
     fn refresh(&mut self) -> Result<Vec<Device>, PlatformError> {
         let mut devices = self.first.refresh()?;
-        devices.extend(self.second.refresh()?);
+        for candidate in self.second.refresh()? {
+            let duplicate = devices.iter().any(|existing| {
+                existing.id == candidate.id
+                    || (existing.kind == candidate.kind
+                        && existing.model.is_some()
+                        && existing.model == candidate.model)
+            });
+            if !duplicate {
+                devices.push(candidate);
+            }
+        }
         Ok(devices)
     }
 }
@@ -332,6 +342,26 @@ mod tests {
         let mut source = CompositeDeviceSource::new(first, second);
 
         assert_eq!(source.refresh().map(|devices| devices.len()), Ok(2));
+    }
+
+    #[test]
+    fn composite_source_removes_physical_duplicates() {
+        let mut bluetooth = device(70);
+        bluetooth.id = DeviceId("bluetooth:3151:402c".into());
+        bluetooth.kind = DeviceKind::Mouse;
+        bluetooth.model = Some("3151:402C".into());
+        let mut hid = bluetooth.clone();
+        hid.id = DeviceId("hid:3151:402c".into());
+        hid.connection = ConnectionType::Usb;
+        let first = SequenceSource {
+            snapshots: [Ok(vec![bluetooth])].into(),
+        };
+        let second = SequenceSource {
+            snapshots: [Ok(vec![hid])].into(),
+        };
+        let mut source = CompositeDeviceSource::new(first, second);
+
+        assert_eq!(source.refresh().map(|devices| devices.len()), Ok(1));
     }
 
     #[test]

@@ -28,6 +28,10 @@ version = "0.1.0"
 [[package]]
 name = "voltra-hid"
 version = "0.1.0"
+dependencies = [
+ "voltra-core",
+ "voltra-platform",
+]
 
 [[package]]
 name = "voltra-platform"

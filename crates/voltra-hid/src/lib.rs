@@ -62,7 +62,12 @@ mod windows_backend {
         ffi::c_void,
         mem::{size_of, zeroed},
         ptr::{null, null_mut},
+        time::SystemTime,
     };
+    use voltra_core::{
+        BatteryLevel, BatteryState, ConnectionState, ConnectionType, Device, DeviceId, DeviceKind,
+    };
+    use voltra_platform::{DeviceSource, PlatformError};
 
     type Bool = i32;
     type Handle = isize;
@@ -76,6 +81,10 @@ mod windows_backend {
     const OPEN_EXISTING: u32 = 3;
     const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
     const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
+    const HID_REPORT_TYPE_FEATURE: i32 = 2;
+    const BATTERY_USAGE_PAGE: u16 = 0x85;
+    const REMAINING_CAPACITY_USAGE: u16 = 0x66;
+    const FULL_CHARGE_CAPACITY_USAGE: u16 = 0x67;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -120,6 +129,41 @@ mod windows_backend {
         feature_indices: u16,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union ValueCapsUsage {
+        range: [u16; 8],
+        not_range: [u16; 8],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ValueCaps {
+        usage_page: u16,
+        report_id: u8,
+        is_alias: u8,
+        bit_field: u16,
+        link_collection: u16,
+        link_usage: u16,
+        link_usage_page: u16,
+        is_range: u8,
+        is_string_range: u8,
+        is_designator_range: u8,
+        is_absolute: u8,
+        has_null: u8,
+        reserved: u8,
+        bit_size: u16,
+        report_count: u16,
+        reserved2: [u16; 5],
+        units_exp: u32,
+        units: u32,
+        logical_min: i32,
+        logical_max: i32,
+        physical_min: i32,
+        physical_max: i32,
+        usage: ValueCapsUsage,
+    }
+
     #[link(name = "setupapi")]
     unsafe extern "system" {
         fn SetupDiGetClassDevsW(
@@ -151,7 +195,27 @@ mod windows_backend {
         fn HidD_GetAttributes(handle: Handle, attributes: *mut Attributes) -> Bool;
         fn HidD_GetPreparsedData(handle: Handle, data: *mut *mut c_void) -> Bool;
         fn HidD_FreePreparsedData(data: *mut c_void) -> Bool;
+        fn HidD_GetFeature(handle: Handle, report: *mut c_void, report_len: u32) -> Bool;
         fn HidP_GetCaps(data: *mut c_void, caps: *mut Caps) -> i32;
+        fn HidP_GetSpecificValueCaps(
+            report_type: i32,
+            usage_page: u16,
+            link_collection: u16,
+            usage: u16,
+            value_caps: *mut ValueCaps,
+            value_caps_len: *mut u16,
+            preparsed: *mut c_void,
+        ) -> i32;
+        fn HidP_GetUsageValue(
+            report_type: i32,
+            usage_page: u16,
+            link_collection: u16,
+            usage: u16,
+            value: *mut u32,
+            preparsed: *mut c_void,
+            report: *mut u8,
+            report_len: u32,
+        ) -> i32;
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -173,6 +237,20 @@ mod windows_backend {
         fn enumerate(&self) -> Result<Vec<HidCollection>, HidError> {
             // SAFETY: all handles and SetupAPI lists are released in this function.
             unsafe { enumerate_windows() }
+        }
+    }
+
+    #[derive(Default)]
+    pub struct WindowsHidBatterySource;
+
+    impl DeviceSource for WindowsHidBatterySource {
+        fn refresh(&mut self) -> Result<Vec<Device>, PlatformError> {
+            let collections = unsafe { enumerate_windows() }
+                .map_err(|error| PlatformError::Io(format!("{error:?}")))?;
+            Ok(collections
+                .iter()
+                .filter_map(|collection| unsafe { read_battery_device(collection) })
+                .collect())
         }
     }
 
@@ -297,10 +375,141 @@ mod windows_backend {
         SetupDiDestroyDeviceInfoList(info);
         Ok(result)
     }
+
+    unsafe fn read_battery_device(collection: &HidCollection) -> Option<Device> {
+        if collection.feature_report_length == 0 {
+            return None;
+        }
+        let wide: Vec<u16> = collection
+            .path
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            0,
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+
+        let mut preparsed = null_mut();
+        if HidD_GetPreparsedData(handle, &mut preparsed) == 0 {
+            CloseHandle(handle);
+            return None;
+        }
+        let percentage = read_battery_percentage(
+            handle,
+            preparsed,
+            u32::from(collection.feature_report_length),
+        );
+        HidD_FreePreparsedData(preparsed);
+        CloseHandle(handle);
+        let percentage = percentage?;
+        let interface = collection
+            .interface_number
+            .map(|value| format!(":{value:02x}"))
+            .unwrap_or_default();
+
+        let kind = if (collection.vendor_id, collection.product_id) == (0x3151, 0x402c) {
+            DeviceKind::Mouse
+        } else {
+            DeviceKind::Other
+        };
+        Some(Device {
+            id: DeviceId(format!(
+                "hid:{:04x}:{:04x}{interface}",
+                collection.vendor_id, collection.product_id
+            )),
+            name: format!("HID Device {}", collection.hardware_id()),
+            custom_name: None,
+            manufacturer: None,
+            model: Some(collection.hardware_id()),
+            kind,
+            connection: ConnectionType::Usb,
+            battery: BatteryState {
+                level: BatteryLevel::Percentage(percentage),
+                charging: false,
+                full: percentage == 100,
+                connection: ConnectionState::Connected,
+                last_updated: Some(SystemTime::now()),
+            },
+        })
+    }
+
+    unsafe fn read_battery_percentage(
+        handle: Handle,
+        preparsed: *mut c_void,
+        report_len: u32,
+    ) -> Option<u8> {
+        let (remaining, remaining_caps) =
+            read_feature_usage(handle, preparsed, report_len, REMAINING_CAPACITY_USAGE)?;
+        if remaining_caps.logical_min == 0 && remaining_caps.logical_max == 100 && remaining <= 100
+        {
+            return Some(remaining as u8);
+        }
+
+        let (full, _) =
+            read_feature_usage(handle, preparsed, report_len, FULL_CHARGE_CAPACITY_USAGE)?;
+        if full == 0 || remaining > full {
+            return None;
+        }
+        u8::try_from((u64::from(remaining) * 100) / u64::from(full)).ok()
+    }
+
+    unsafe fn read_feature_usage(
+        handle: Handle,
+        preparsed: *mut c_void,
+        report_len: u32,
+        usage: u16,
+    ) -> Option<(u32, ValueCaps)> {
+        let mut caps: ValueCaps = zeroed();
+        let mut caps_len = 1;
+        if HidP_GetSpecificValueCaps(
+            HID_REPORT_TYPE_FEATURE,
+            BATTERY_USAGE_PAGE,
+            0,
+            usage,
+            &mut caps,
+            &mut caps_len,
+            preparsed,
+        ) != HIDP_STATUS_SUCCESS
+            || caps_len == 0
+            || caps.report_count != 1
+        {
+            return None;
+        }
+
+        let mut report = vec![0u8; report_len as usize];
+        *report.first_mut()? = caps.report_id;
+        if HidD_GetFeature(handle, report.as_mut_ptr().cast(), report_len) == 0 {
+            return None;
+        }
+        let mut value = 0;
+        if HidP_GetUsageValue(
+            HID_REPORT_TYPE_FEATURE,
+            BATTERY_USAGE_PAGE,
+            caps.link_collection,
+            usage,
+            &mut value,
+            preparsed,
+            report.as_mut_ptr(),
+            report_len,
+        ) != HIDP_STATUS_SUCCESS
+        {
+            return None;
+        }
+        Some((value, caps))
+    }
 }
 
 #[cfg(windows)]
-pub use windows_backend::WindowsHidProvider;
+pub use windows_backend::{WindowsHidBatterySource, WindowsHidProvider};
 
 #[cfg(test)]
 mod tests {
