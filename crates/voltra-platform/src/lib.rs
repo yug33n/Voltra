@@ -117,6 +117,10 @@ impl<S: DeviceSource> DevicePoller<S> {
             return PollOutcome::NotDue;
         }
 
+        self.refresh_now(now)
+    }
+
+    pub fn refresh_now(&mut self, now: Instant) -> PollOutcome {
         match self.monitor.refresh() {
             Ok(events) => {
                 self.current_retry = self.policy.retry_initial.min(self.policy.retry_max);

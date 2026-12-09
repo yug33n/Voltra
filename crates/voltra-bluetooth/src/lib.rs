@@ -282,7 +282,7 @@ mod windows_backend {
         let level = level?;
         let identity = parse_bluetooth_vid_pid(path);
         let (name, kind) = match identity {
-            Some((0x3151, 0x402c)) => ("Bluetooth Mouse 3151:402C".into(), DeviceKind::Mouse),
+            Some((0x3151, 0x402c)) => ("Bluetooth Mouse".into(), DeviceKind::Mouse),
             Some((vendor, product)) => (
                 format!("Bluetooth Device {vendor:04X}:{product:04X}"),
                 DeviceKind::Other,

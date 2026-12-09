@@ -1,82 +1,85 @@
-use std::time::{Duration, Instant};
-use voltra_platform::{DevicePoller, PollOutcome, PollingPolicy};
-use voltra_storage::AppSettings;
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-#[cfg(not(windows))]
-use voltra_platform::UnavailableDeviceSource;
 #[cfg(windows)]
-use voltra_platform::{CompositeDeviceSource, WindowsBatterySource};
+mod windows_tray;
 
+#[cfg(windows)]
+use std::{
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 #[cfg(windows)]
 use voltra_bluetooth::WindowsBluetoothBatterySource;
-
-#[cfg(not(windows))]
-use voltra_hid::{HidProvider, UnavailableHidProvider};
 #[cfg(windows)]
-use voltra_hid::{HidProvider, WindowsHidBatterySource, WindowsHidProvider};
+use voltra_hid::WindowsHidBatterySource;
+#[cfg(windows)]
+use voltra_platform::{
+    CompositeDeviceSource, DevicePoller, PollOutcome, PollingPolicy, WindowsBatterySource,
+};
+#[cfg(windows)]
+use voltra_storage::AppSettings;
 
+#[cfg(windows)]
+type WindowsSource = CompositeDeviceSource<
+    CompositeDeviceSource<WindowsBatterySource, WindowsBluetoothBatterySource>,
+    WindowsHidBatterySource,
+>;
+#[cfg(windows)]
+type WindowsPoller = DevicePoller<WindowsSource>;
+
+#[cfg(windows)]
+static POLLER: OnceLock<Mutex<WindowsPoller>> = OnceLock::new();
+
+#[cfg(windows)]
 fn main() {
     let settings = AppSettings::default();
-    #[cfg(windows)]
+    let interval = Duration::from_secs(u64::from(settings.poll_interval_seconds));
     let source = CompositeDeviceSource::new(
         CompositeDeviceSource::new(WindowsBatterySource, WindowsBluetoothBatterySource),
         WindowsHidBatterySource,
     );
-    #[cfg(not(windows))]
-    let source = UnavailableDeviceSource;
-
+    let policy = PollingPolicy::new(interval);
     let now = Instant::now();
-    let policy = PollingPolicy::new(Duration::from_secs(u64::from(
-        settings.poll_interval_seconds,
-    )));
-    let mut poller = DevicePoller::new(source, policy, now);
-    match poller.poll(now) {
-        PollOutcome::Refreshed(events) => println!("device events: {events:?}"),
-        PollOutcome::Failed(error) => {
-            eprintln!("device source is not available: {error:?}");
-        }
-        PollOutcome::NotDue => {}
+    if POLLER
+        .set(Mutex::new(DevicePoller::new(source, policy, now)))
+        .is_err()
+    {
+        return;
     }
 
-    println!("Voltra {} foundation started", env!("CARGO_PKG_VERSION"));
-    println!("display mode: {}", settings.display_mode);
-    println!("system devices found: {}", poller.devices().count());
-    println!(
-        "next battery poll in: {}s",
-        poller.next_poll_in(now).as_secs()
-    );
-    for device in poller.devices() {
-        println!(
-            "  {}: {}% charging={} full={}",
-            device.display_name(),
-            device
+    if let Err(error) = windows_tray::run(refresh_summary, interval) {
+        eprintln!("Voltra tray failed: {error}");
+    }
+}
+
+#[cfg(windows)]
+fn refresh_summary() -> String {
+    let Some(poller) = POLLER.get() else {
+        return "No battery data available.".into();
+    };
+    let mut poller = poller.lock().unwrap_or_else(|error| error.into_inner());
+    let status = match poller.refresh_now(Instant::now()) {
+        PollOutcome::Failed(error) => Some(format!("Refresh failed: {error:?}")),
+        PollOutcome::NotDue | PollOutcome::Refreshed(_) => None,
+    };
+    let mut lines: Vec<String> = poller
+        .devices()
+        .map(|device| {
+            let level = device
                 .battery
                 .level
                 .percentage()
-                .map_or("unknown".into(), |value| value.to_string()),
-            device.battery.charging,
-            device.battery.full
-        );
+                .map_or_else(|| "unknown".into(), |value| format!("{value}%"));
+            format!("{}: {level}", device.display_name())
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push(status.unwrap_or_else(|| "No battery devices found.".into()));
     }
+    lines.join("\n")
+}
 
-    #[cfg(windows)]
-    let hid_provider = WindowsHidProvider;
-    #[cfg(not(windows))]
-    let hid_provider = UnavailableHidProvider::default();
-
-    match hid_provider.enumerate() {
-        Ok(collections) => {
-            println!("HID collections found: {}", collections.len());
-            for collection in collections.iter().take(10) {
-                println!(
-                    "  {} interface={:?} usage={:04X}:{:04X}",
-                    collection.hardware_id(),
-                    collection.interface_number,
-                    collection.usage_page,
-                    collection.usage
-                );
-            }
-        }
-        Err(error) => eprintln!("HID enumeration unavailable: {error:?}"),
-    }
+#[cfg(not(windows))]
+fn main() {
+    println!("Voltra currently supports Windows only.");
 }
