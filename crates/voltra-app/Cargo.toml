@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 voltra-core = { path = "../voltra-core" }
+voltra-hid = { path = "../voltra-hid" }
 voltra-platform = { path = "../voltra-platform" }
 voltra-storage = { path = "../voltra-storage" }
 

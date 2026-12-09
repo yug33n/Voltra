@@ -7,6 +7,7 @@ name = "voltra-app"
 version = "0.1.0"
 dependencies = [
  "voltra-core",
+ "voltra-hid",
  "voltra-platform",
  "voltra-storage",
 ]
