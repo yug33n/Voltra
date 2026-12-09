@@ -1,4 +1,4 @@
-use voltra_platform::DeviceSource;
+use voltra_platform::DeviceMonitor;
 use voltra_storage::AppSettings;
 
 #[cfg(not(windows))]
@@ -14,12 +14,13 @@ use voltra_hid::{HidProvider, WindowsHidProvider};
 fn main() {
     let settings = AppSettings::default();
     #[cfg(windows)]
-    let mut source = WindowsBatterySource;
+    let source = WindowsBatterySource;
     #[cfg(not(windows))]
-    let mut source = UnavailableDeviceSource;
+    let source = UnavailableDeviceSource;
 
-    let devices = match source.refresh() {
-        Ok(devices) => devices,
+    let mut monitor = DeviceMonitor::new(source);
+    let events = match monitor.refresh() {
+        Ok(events) => events,
         Err(error) => {
             eprintln!("device source is not available: {error:?}");
             Vec::new()
@@ -28,8 +29,9 @@ fn main() {
 
     println!("Voltra {} foundation started", env!("CARGO_PKG_VERSION"));
     println!("display mode: {}", settings.display_mode);
-    println!("system devices found: {}", devices.len());
-    for device in &devices {
+    println!("device events: {events:?}");
+    println!("system devices found: {}", monitor.devices().count());
+    for device in monitor.devices() {
         println!(
             "  {}: {}% charging={} full={}",
             device.display_name(),
