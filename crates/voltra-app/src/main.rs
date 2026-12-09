@@ -11,6 +11,8 @@ use std::{
 #[cfg(windows)]
 use voltra_bluetooth::WindowsBluetoothBatterySource;
 #[cfg(windows)]
+use voltra_core::{ConnectionType, DeviceKind};
+#[cfg(windows)]
 use voltra_hid::WindowsHidBatterySource;
 #[cfg(windows)]
 use voltra_platform::{
@@ -47,15 +49,15 @@ fn main() {
         return;
     }
 
-    if let Err(error) = windows_tray::run(refresh_summary, interval) {
+    if let Err(error) = windows_tray::run(refresh_snapshot, interval) {
         eprintln!("Voltra tray failed: {error}");
     }
 }
 
 #[cfg(windows)]
-fn refresh_summary() -> String {
+fn refresh_snapshot() -> windows_tray::AppSnapshot {
     let Some(poller) = POLLER.get() else {
-        return "No battery data available.".into();
+        return windows_tray::AppSnapshot::new("No battery data available.", "Voltra");
     };
     let mut poller = poller.lock().unwrap_or_else(|error| error.into_inner());
     let status = match poller.refresh_now(Instant::now()) {
@@ -76,7 +78,52 @@ fn refresh_summary() -> String {
     if lines.is_empty() {
         lines.push(status.unwrap_or_else(|| "No battery devices found.".into()));
     }
-    lines.join("\n")
+    let taskbar_devices: Vec<_> = poller
+        .devices()
+        .filter(|device| device.connection != ConnectionType::SystemBattery)
+        .map(|device| {
+            let level = device
+                .battery
+                .level
+                .percentage()
+                .map_or_else(|| "?".into(), |value| format!("{value}%"));
+            (
+                windows_tray::TaskbarItem {
+                    kind: device.kind,
+                    percentage: device.battery.level.percentage(),
+                    charging: device.battery.charging,
+                    full: device.battery.full,
+                },
+                format!("{} {level}", device_icon(device.kind)),
+            )
+        })
+        .collect();
+    let taskbar = if taskbar_devices.is_empty() {
+        "Voltra".into()
+    } else {
+        taskbar_devices
+            .iter()
+            .map(|(_, label)| label.as_str())
+            .collect::<Vec<_>>()
+            .join("   ")
+    };
+    let taskbar_items = taskbar_devices.into_iter().map(|(item, _)| item).collect();
+    windows_tray::AppSnapshot::with_items(lines.join("\n"), taskbar, taskbar_items)
+}
+
+#[cfg(windows)]
+fn device_icon(kind: DeviceKind) -> &'static str {
+    match kind {
+        DeviceKind::Headphones | DeviceKind::Earbuds => "\u{1f3a7}",
+        DeviceKind::Mouse => "\u{1f5b1}",
+        DeviceKind::Keyboard => "\u{2328}",
+        DeviceKind::Gamepad => "\u{1f3ae}",
+        DeviceKind::Speaker => "\u{1f50a}",
+        DeviceKind::Laptop => "\u{1f50b}",
+        DeviceKind::Smartphone => "\u{1f4f1}",
+        DeviceKind::Smartwatch => "\u{231a}",
+        DeviceKind::Other => "\u{1f50b}",
+    }
 }
 
 #[cfg(not(windows))]
