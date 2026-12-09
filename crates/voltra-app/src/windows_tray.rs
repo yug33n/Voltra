@@ -60,6 +60,7 @@ const WM_ERASEBKGND: u32 = 0x0014;
 const WM_NULL: u32 = 0x0000;
 const WM_COMMAND: u32 = 0x0111;
 const WM_TIMER: u32 = 0x0113;
+const WM_POWERBROADCAST: u32 = 0x0218;
 const WM_CONTEXTMENU: u32 = 0x007b;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
@@ -93,6 +94,12 @@ const TASKBAR_TIMER_ID: usize = 2;
 const CMD_OPEN: usize = 1001;
 const CMD_REFRESH: usize = 1002;
 const CMD_EXIT: usize = 1003;
+
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+const PBT_APMPOWERSTATUSCHANGE: usize = 0x000a;
+const PBT_POWERSETTINGCHANGE: usize = 0x8013;
+const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0;
 
 const WS_CHILD: u32 = 0x4000_0000;
 const WS_POPUP: u32 = 0x8000_0000;
@@ -130,6 +137,21 @@ static TASKBAR_WIDGET: OnceLock<Mutex<Handle>> = OnceLock::new();
 static APP_INSTANCE: AtomicIsize = AtomicIsize::new(0);
 static APP_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
+static POWER_SOURCE_NOTIFICATION: AtomicIsize = AtomicIsize::new(0);
+static BATTERY_NOTIFICATION: AtomicIsize = AtomicIsize::new(0);
+
+const GUID_ACDC_POWER_SOURCE: Guid = Guid {
+    data1: 0x5d3e9a59,
+    data2: 0xe9d5,
+    data3: 0x4b00,
+    data4: [0xa6, 0xbd, 0xff, 0x34, 0xff, 0x51, 0x65, 0x48],
+};
+const GUID_BATTERY_PERCENTAGE_REMAINING: Guid = Guid {
+    data1: 0xa7ad8041,
+    data2: 0xb45a,
+    data3: 0x4cae,
+    data4: [0x87, 0xa3, 0xee, 0xcb, 0xb4, 0x68, 0xa9, 0xe1],
+};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -227,6 +249,12 @@ unsafe extern "system" {
     fn SetProcessDpiAwarenessContext(value: Handle) -> i32;
     fn RegisterClassW(class: *const WindowClass) -> u16;
     fn RegisterWindowMessageW(value: *const u16) -> u32;
+    fn RegisterPowerSettingNotification(
+        recipient: Handle,
+        power_setting_guid: *const Guid,
+        flags: u32,
+    ) -> Handle;
+    fn UnregisterPowerSettingNotification(notification: Handle) -> i32;
     fn FindWindowW(class_name: *const u16, window_name: *const u16) -> Handle;
     fn FindWindowExW(
         parent: Handle,
@@ -431,6 +459,7 @@ unsafe fn run_native(interval: Duration) -> Result<(), String> {
         return Err("failed to create the tray window".into());
     }
     APP_WINDOW.store(hwnd, Ordering::Relaxed);
+    register_power_notifications(hwnd);
     let taskbar_created = wide("TaskbarCreated");
     TASKBAR_CREATED_MESSAGE.store(
         RegisterWindowMessageW(taskbar_created.as_ptr()),
@@ -482,6 +511,20 @@ unsafe extern "system" fn window_proc(
             ensure_taskbar_widget();
             0
         }
+        WM_POWERBROADCAST
+            if matches!(
+                wparam,
+                PBT_APMRESUMEAUTOMATIC
+                    | PBT_APMRESUMESUSPEND
+                    | PBT_APMPOWERSTATUSCHANGE
+                    | PBT_POWERSETTINGCHANGE
+            ) =>
+        {
+            // Device drivers often become queryable a moment after resume;
+            // the normal polling timer will perform a follow-up refresh.
+            refresh_snapshot(hwnd);
+            1
+        }
         TRAY_CALLBACK => {
             let event = (lparam as u32) & 0xffff;
             if event == WM_CONTEXTMENU || event == WM_RBUTTONUP {
@@ -499,12 +542,43 @@ unsafe extern "system" fn window_proc(
             KillTimer(hwnd, TIMER_ID);
             KillTimer(hwnd, TASKBAR_TIMER_ID);
             destroy_taskbar_widget();
+            unregister_power_notifications();
             delete_tray_icon(hwnd);
             APP_WINDOW.store(0, Ordering::Relaxed);
             PostQuitMessage(0);
             0
         }
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
+    }
+}
+
+unsafe fn register_power_notifications(hwnd: Handle) {
+    let power_source = RegisterPowerSettingNotification(
+        hwnd,
+        &GUID_ACDC_POWER_SOURCE,
+        DEVICE_NOTIFY_WINDOW_HANDLE,
+    );
+    if power_source != 0 {
+        POWER_SOURCE_NOTIFICATION.store(power_source, Ordering::Relaxed);
+    }
+    let battery = RegisterPowerSettingNotification(
+        hwnd,
+        &GUID_BATTERY_PERCENTAGE_REMAINING,
+        DEVICE_NOTIFY_WINDOW_HANDLE,
+    );
+    if battery != 0 {
+        BATTERY_NOTIFICATION.store(battery, Ordering::Relaxed);
+    }
+}
+
+unsafe fn unregister_power_notifications() {
+    let power_source = POWER_SOURCE_NOTIFICATION.swap(0, Ordering::Relaxed);
+    if power_source != 0 {
+        UnregisterPowerSettingNotification(power_source);
+    }
+    let battery = BATTERY_NOTIFICATION.swap(0, Ordering::Relaxed);
+    if battery != 0 {
+        UnregisterPowerSettingNotification(battery);
     }
 }
 
