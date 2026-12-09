@@ -14,6 +14,25 @@ pub trait DeviceSource {
     fn refresh(&mut self) -> Result<Vec<Device>, PlatformError>;
 }
 
+pub struct CompositeDeviceSource<A, B> {
+    first: A,
+    second: B,
+}
+
+impl<A, B> CompositeDeviceSource<A, B> {
+    pub fn new(first: A, second: B) -> Self {
+        Self { first, second }
+    }
+}
+
+impl<A: DeviceSource, B: DeviceSource> DeviceSource for CompositeDeviceSource<A, B> {
+    fn refresh(&mut self) -> Result<Vec<Device>, PlatformError> {
+        let mut devices = self.first.refresh()?;
+        devices.extend(self.second.refresh()?);
+        Ok(devices)
+    }
+}
+
 pub struct DeviceMonitor<S> {
     source: S,
     manager: DeviceManager,
@@ -298,6 +317,21 @@ mod tests {
                 .and_then(|item| item.battery.level.percentage()),
             Some(42)
         );
+    }
+
+    #[test]
+    fn composite_source_combines_snapshots() {
+        let first = SequenceSource {
+            snapshots: [Ok(vec![device(70)])].into(),
+        };
+        let mut second_device = device(30);
+        second_device.id = DeviceId("bluetooth:mouse".into());
+        let second = SequenceSource {
+            snapshots: [Ok(vec![second_device])].into(),
+        };
+        let mut source = CompositeDeviceSource::new(first, second);
+
+        assert_eq!(source.refresh().map(|devices| devices.len()), Ok(2));
     }
 
     #[test]

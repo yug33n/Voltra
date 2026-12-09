@@ -5,7 +5,10 @@ use voltra_storage::AppSettings;
 #[cfg(not(windows))]
 use voltra_platform::UnavailableDeviceSource;
 #[cfg(windows)]
-use voltra_platform::WindowsBatterySource;
+use voltra_platform::{CompositeDeviceSource, WindowsBatterySource};
+
+#[cfg(windows)]
+use voltra_bluetooth::WindowsBluetoothBatterySource;
 
 #[cfg(not(windows))]
 use voltra_hid::{HidProvider, UnavailableHidProvider};
@@ -15,7 +18,7 @@ use voltra_hid::{HidProvider, WindowsHidProvider};
 fn main() {
     let settings = AppSettings::default();
     #[cfg(windows)]
-    let source = WindowsBatterySource;
+    let source = CompositeDeviceSource::new(WindowsBatterySource, WindowsBluetoothBatterySource);
     #[cfg(not(windows))]
     let source = UnavailableDeviceSource;
 

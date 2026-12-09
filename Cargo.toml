@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/voltra-bluetooth",
     "crates/voltra-core",
     "crates/voltra-hid",
     "crates/voltra-platform",

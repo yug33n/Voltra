@@ -6,10 +6,19 @@ version = 4
 name = "voltra-app"
 version = "0.1.0"
 dependencies = [
+ "voltra-bluetooth",
  "voltra-core",
  "voltra-hid",
  "voltra-platform",
  "voltra-storage",
+]
+
+[[package]]
+name = "voltra-bluetooth"
+version = "0.1.0"
+dependencies = [
+ "voltra-core",
+ "voltra-platform",
 ]
 
 [[package]]
