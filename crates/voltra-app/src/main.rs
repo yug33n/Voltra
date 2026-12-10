@@ -34,7 +34,7 @@ static POLLER: OnceLock<Mutex<WindowsPoller>> = OnceLock::new();
 
 #[cfg(windows)]
 fn main() {
-    let settings = AppSettings::default();
+    let settings = AppSettings::load();
     let interval = Duration::from_secs(u64::from(settings.poll_interval_seconds));
     let source = CompositeDeviceSource::new(
         CompositeDeviceSource::new(WindowsBatterySource, WindowsBluetoothBatterySource),
@@ -49,7 +49,7 @@ fn main() {
         return;
     }
 
-    if let Err(error) = windows_tray::run(refresh_snapshot, interval) {
+    if let Err(error) = windows_tray::run(refresh_snapshot, interval, settings) {
         eprintln!("Voltra tray failed: {error}");
     }
 }

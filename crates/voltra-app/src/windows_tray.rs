@@ -12,6 +12,7 @@ use std::{
 };
 
 use voltra_core::DeviceKind;
+use voltra_storage::AppSettings;
 
 type Handle = isize;
 type RefreshCallback = fn() -> AppSnapshot;
@@ -85,6 +86,7 @@ const NIF_SHOWTIP: u32 = 0x80;
 const NOTIFYICON_VERSION_4: u32 = 4;
 
 const MF_STRING: u32 = 0;
+const MF_CHECKED: u32 = 0x0008;
 const MF_SEPARATOR: u32 = 0x0800;
 const TPM_RIGHTBUTTON: u32 = 0x0002;
 const TPM_NONOTIFY: u32 = 0x0080;
@@ -98,6 +100,8 @@ const TASKBAR_TIMER_ID: usize = 2;
 const CMD_OPEN: usize = 1001;
 const CMD_REFRESH: usize = 1002;
 const CMD_EXIT: usize = 1003;
+const CMD_TOGGLE_WIDGET: usize = 1004;
+const CMD_TOGGLE_CHARGING: usize = 1005;
 
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
@@ -142,6 +146,7 @@ const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: Handle = -4;
 
 static REFRESH_CALLBACK: OnceLock<RefreshCallback> = OnceLock::new();
 static CURRENT_SNAPSHOT: OnceLock<Mutex<AppSnapshot>> = OnceLock::new();
+static CURRENT_SETTINGS: OnceLock<Mutex<AppSettings>> = OnceLock::new();
 static TASKBAR_WIDGET: OnceLock<Mutex<Handle>> = OnceLock::new();
 static SUMMARY_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static SUMMARY_CLOSE_HOVERED: AtomicBool = AtomicBool::new(false);
@@ -407,13 +412,20 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-pub fn run(refresh: RefreshCallback, interval: Duration) -> Result<(), String> {
+pub fn run(
+    refresh: RefreshCallback,
+    interval: Duration,
+    settings: AppSettings,
+) -> Result<(), String> {
     REFRESH_CALLBACK
         .set(refresh)
         .map_err(|_| "tray callback is already initialized".to_string())?;
     CURRENT_SNAPSHOT
         .set(Mutex::new(refresh()))
         .map_err(|_| "tray state is already initialized".to_string())?;
+    CURRENT_SETTINGS
+        .set(Mutex::new(settings))
+        .map_err(|_| "settings are already initialized".to_string())?;
     TASKBAR_WIDGET
         .set(Mutex::new(0))
         .map_err(|_| "taskbar state is already initialized".to_string())?;
@@ -619,8 +631,55 @@ unsafe fn handle_command(hwnd: Handle, command: usize) {
         CMD_EXIT => {
             DestroyWindow(hwnd);
         }
+        CMD_TOGGLE_WIDGET => {
+            update_settings(|settings| {
+                settings.show_taskbar_widget = !settings.show_taskbar_widget
+            });
+            if taskbar_widget_enabled() {
+                ensure_taskbar_widget();
+            } else {
+                destroy_taskbar_widget();
+            }
+        }
+        CMD_TOGGLE_CHARGING => {
+            update_settings(|settings| settings.charging_highlight = !settings.charging_highlight);
+            invalidate_taskbar_widget();
+        }
         _ => {}
     }
+}
+
+fn taskbar_widget_enabled() -> bool {
+    CURRENT_SETTINGS
+        .get()
+        .map(|state| {
+            state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .show_taskbar_widget
+        })
+        .unwrap_or(true)
+}
+
+fn charging_highlight_enabled() -> bool {
+    CURRENT_SETTINGS
+        .get()
+        .map(|state| {
+            state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .charging_highlight
+        })
+        .unwrap_or(true)
+}
+
+fn update_settings(update: impl FnOnce(&mut AppSettings)) {
+    let Some(state) = CURRENT_SETTINGS.get() else {
+        return;
+    };
+    let mut settings = state.lock().unwrap_or_else(|error| error.into_inner());
+    update(&mut settings);
+    let _ = settings.save();
 }
 
 unsafe fn refresh_snapshot(hwnd: Handle) {
@@ -1028,9 +1087,25 @@ unsafe fn show_context_menu(hwnd: Handle) {
     }
     let open = wide("Open");
     let refresh = wide("Refresh");
+    let widget = wide("Show taskbar widget");
+    let charging = wide("Highlight charging");
     let exit = wide("Exit");
     AppendMenuW(menu, MF_STRING, CMD_OPEN, open.as_ptr());
     AppendMenuW(menu, MF_STRING, CMD_REFRESH, refresh.as_ptr());
+    let widget_flags = MF_STRING
+        | if taskbar_widget_enabled() {
+            MF_CHECKED
+        } else {
+            0
+        };
+    let charging_flags = MF_STRING
+        | if charging_highlight_enabled() {
+            MF_CHECKED
+        } else {
+            0
+        };
+    AppendMenuW(menu, widget_flags, CMD_TOGGLE_WIDGET, widget.as_ptr());
+    AppendMenuW(menu, charging_flags, CMD_TOGGLE_CHARGING, charging.as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING, CMD_EXIT, exit.as_ptr());
 
@@ -1107,6 +1182,10 @@ unsafe fn register_taskbar_widget_class(instance: Handle) -> bool {
 }
 
 unsafe fn ensure_taskbar_widget() -> bool {
+    if !taskbar_widget_enabled() {
+        destroy_taskbar_widget();
+        return false;
+    }
     let shell_class = wide("Shell_TrayWnd");
     let notify_class = wide("TrayNotifyWnd");
     let shell = FindWindowW(shell_class.as_ptr(), null());
@@ -1418,7 +1497,7 @@ unsafe fn paint_taskbar_widget(hwnd: Handle) {
 const DT_LEFT: u32 = 0x0000;
 
 fn item_color(item: TaskbarItem) -> u32 {
-    if item.charging {
+    if item.charging && charging_highlight_enabled() {
         CHARGING_COLOR
     } else if item.percentage.is_some_and(|value| value <= 15) {
         LOW_BATTERY_COLOR
