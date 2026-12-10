@@ -6,7 +6,7 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicIsize, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -63,9 +63,12 @@ const WM_COMMAND: u32 = 0x0111;
 const WM_TIMER: u32 = 0x0113;
 const WM_POWERBROADCAST: u32 = 0x0218;
 const WM_CONTEXTMENU: u32 = 0x007b;
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_RBUTTONUP: u32 = 0x0205;
+const WM_MOUSELEAVE: u32 = 0x02a3;
 const WM_USER: u32 = 0x0400;
 const WM_APP: u32 = 0x8000;
 const TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -111,6 +114,7 @@ const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 const LWA_COLORKEY: u32 = 0x0000_0001;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_SHOWWINDOW: u32 = 0x0040;
+const TME_LEAVE: u32 = 0x0000_0002;
 const GWL_STYLE: i32 = -16;
 const DT_CENTER: u32 = 0x0001;
 const DT_RIGHT: u32 = 0x0002;
@@ -140,6 +144,7 @@ static REFRESH_CALLBACK: OnceLock<RefreshCallback> = OnceLock::new();
 static CURRENT_SNAPSHOT: OnceLock<Mutex<AppSnapshot>> = OnceLock::new();
 static TASKBAR_WIDGET: OnceLock<Mutex<Handle>> = OnceLock::new();
 static SUMMARY_WINDOW: AtomicIsize = AtomicIsize::new(0);
+static SUMMARY_CLOSE_HOVERED: AtomicBool = AtomicBool::new(false);
 static APP_INSTANCE: AtomicIsize = AtomicIsize::new(0);
 static APP_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
@@ -227,6 +232,14 @@ struct PaintStruct {
 }
 
 #[repr(C)]
+struct TrackMouseEventData {
+    size: u32,
+    flags: u32,
+    window: Handle,
+    hover_time: u32,
+}
+
+#[repr(C)]
 struct Message {
     hwnd: Handle,
     message: u32,
@@ -308,6 +321,7 @@ unsafe extern "system" {
     fn FillRect(device_context: Handle, rect: *const Rect, brush: Handle) -> i32;
     fn ShowWindow(hwnd: Handle, command: i32) -> i32;
     fn UpdateWindow(hwnd: Handle) -> i32;
+    fn TrackMouseEvent(event: *mut TrackMouseEventData) -> i32;
     fn PostQuitMessage(exit_code: i32);
     fn GetMessageW(message: *mut Message, hwnd: Handle, min: u32, max: u32) -> i32;
     fn TranslateMessage(message: *const Message) -> i32;
@@ -751,14 +765,28 @@ unsafe extern "system" fn summary_window_proc(
             0
         }
         WM_ERASEBKGND => 1,
-        WM_LBUTTONUP => {
-            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-            let x = (lparam as u16) as i32;
-            let y = ((lparam >> 16) as u16) as i32;
-            let mut client: Rect = zeroed();
-            GetClientRect(hwnd, &mut client);
-            let close_size = 40_i32.saturating_mul(dpi) / 96;
-            if x >= client.right - close_size && y <= close_size {
+        WM_MOUSEMOVE => {
+            let hovered = summary_close_hit_test(hwnd, lparam);
+            if SUMMARY_CLOSE_HOVERED.swap(hovered, Ordering::Relaxed) != hovered {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            let mut tracking = TrackMouseEventData {
+                size: size_of::<TrackMouseEventData>() as u32,
+                flags: TME_LEAVE,
+                window: hwnd,
+                hover_time: 0,
+            };
+            TrackMouseEvent(&mut tracking);
+            0
+        }
+        WM_MOUSELEAVE => {
+            if SUMMARY_CLOSE_HOVERED.swap(false, Ordering::Relaxed) {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            if summary_close_hit_test(hwnd, lparam) {
                 DestroyWindow(hwnd);
             }
             0
@@ -768,6 +796,7 @@ unsafe extern "system" fn summary_window_proc(
             0
         }
         WM_NCDESTROY => {
+            SUMMARY_CLOSE_HOVERED.store(false, Ordering::Relaxed);
             if SUMMARY_WINDOW.load(Ordering::Relaxed) == hwnd {
                 SUMMARY_WINDOW.store(0, Ordering::Relaxed);
             }
@@ -775,6 +804,19 @@ unsafe extern "system" fn summary_window_proc(
         }
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
     }
+}
+
+unsafe fn summary_close_hit_test(hwnd: Handle, lparam: isize) -> bool {
+    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+    let x = (lparam as u16 as i16) as i32;
+    let y = ((lparam >> 16) as u16 as i16) as i32;
+    let mut client: Rect = zeroed();
+    if GetClientRect(hwnd, &mut client) == 0 {
+        return false;
+    }
+    let close_width = 52_i32.saturating_mul(dpi) / 96;
+    let header_height = SUMMARY_HEADER_HEIGHT.saturating_mul(dpi) / 96;
+    x >= client.right - close_width && x < client.right && y >= 0 && y < header_height
 }
 
 unsafe fn paint_summary_window(hwnd: Handle) {
@@ -806,7 +848,6 @@ unsafe fn paint_summary_window(hwnd: Handle) {
         FillRect(device_context, &header_rect, header);
         DeleteObject(header);
     }
-
     let face = wide("Segoe UI");
     let title_font = CreateFontW(
         -scale(17),
@@ -871,7 +912,12 @@ unsafe fn paint_summary_window(hwnd: Handle) {
     MoveToEx(device_context, 0, header_height - 1, null_mut());
     LineTo(device_context, client.right, header_height - 1);
 
-    let close_pen = CreatePen(PS_SOLID, scale(2).max(1), SECONDARY_TEXT_COLOR);
+    let close_color = if SUMMARY_CLOSE_HOVERED.load(Ordering::Relaxed) {
+        0x0038_38e8
+    } else {
+        SECONDARY_TEXT_COLOR
+    };
+    let close_pen = CreatePen(PS_SOLID, scale(2).max(1), close_color);
     if close_pen != 0 {
         SelectObject(device_context, close_pen);
     }

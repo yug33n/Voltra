@@ -1,5 +1,7 @@
 //! HID discovery and descriptor normalization.
 
+mod drivers;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HidCollection {
     pub path: String,
@@ -41,11 +43,22 @@ impl HidProvider for UnavailableHidProvider {
 }
 
 pub fn parse_vid_pid(path: &str) -> Option<(u16, u16)> {
-    fn field(path: &str, name: &str) -> Option<u16> {
-        let start = path.to_ascii_lowercase().find(name)? + name.len();
-        u16::from_str_radix(path.get(start..start + 4)?, 16).ok()
+    fn field(path: &str, usb_name: &str, bluetooth_name: &str) -> Option<u16> {
+        let lower = path.to_ascii_lowercase();
+        if let Some(index) = lower.find(usb_name) {
+            let start = index + usb_name.len();
+            return u16::from_str_radix(lower.get(start..start + 4)?, 16).ok();
+        }
+
+        let start = lower.find(bluetooth_name)? + bluetooth_name.len();
+        let end = lower[start..]
+            .find(['_', '#'])
+            .map(|offset| start + offset)
+            .unwrap_or(lower.len());
+        let value = lower.get(start..end)?;
+        u16::from_str_radix(value.get(value.len().checked_sub(4)?..)?, 16).ok()
     }
-    Some((field(path, "vid_")?, field(path, "pid_")?))
+    Some((field(path, "vid_", "vid&")?, field(path, "pid_", "pid&")?))
 }
 
 pub fn parse_interface_number(path: &str) -> Option<u8> {
@@ -57,12 +70,16 @@ pub fn parse_interface_number(path: &str) -> Option<u8> {
 #[cfg(windows)]
 #[allow(unsafe_code, unsafe_op_in_unsafe_fn)]
 mod windows_backend {
-    use super::{HidCollection, HidError, HidProvider, parse_interface_number, parse_vid_pid};
+    use super::{
+        HidCollection, HidError, HidProvider, drivers, parse_interface_number, parse_vid_pid,
+    };
     use std::{
+        collections::BTreeSet,
         ffi::c_void,
         mem::{size_of, zeroed},
         ptr::{null, null_mut},
-        time::SystemTime,
+        thread,
+        time::{Duration, SystemTime},
     };
     use voltra_core::{
         BatteryLevel, BatteryState, ConnectionState, ConnectionType, Device, DeviceId, DeviceKind,
@@ -76,10 +93,7 @@ mod windows_backend {
     const DIGCF_DEVICEINTERFACE: u32 = 0x10;
     const FILE_SHARE_READ: u32 = 1;
     const FILE_SHARE_WRITE: u32 = 2;
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const GENERIC_WRITE: u32 = 0x4000_0000;
     const OPEN_EXISTING: u32 = 3;
-    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
     const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
     const HID_REPORT_TYPE_FEATURE: i32 = 2;
     const BATTERY_USAGE_PAGE: u16 = 0x85;
@@ -196,6 +210,7 @@ mod windows_backend {
         fn HidD_GetPreparsedData(handle: Handle, data: *mut *mut c_void) -> Bool;
         fn HidD_FreePreparsedData(data: *mut c_void) -> Bool;
         fn HidD_GetFeature(handle: Handle, report: *mut c_void, report_len: u32) -> Bool;
+        fn HidD_SetFeature(handle: Handle, report: *const c_void, report_len: u32) -> Bool;
         fn HidP_GetCaps(data: *mut c_void, caps: *mut Caps) -> i32;
         fn HidP_GetSpecificValueCaps(
             report_type: i32,
@@ -247,10 +262,30 @@ mod windows_backend {
         fn refresh(&mut self) -> Result<Vec<Device>, PlatformError> {
             let collections = unsafe { enumerate_windows() }
                 .map_err(|error| PlatformError::Io(format!("{error:?}")))?;
-            Ok(collections
-                .iter()
-                .filter_map(|collection| unsafe { read_battery_device(collection) })
-                .collect())
+            let mut devices = Vec::new();
+            let mut claimed = BTreeSet::new();
+
+            for collection in &collections {
+                let identity = (collection.vendor_id, collection.product_id);
+                if claimed.contains(&identity) {
+                    continue;
+                }
+                if let Some(found) = unsafe { read_vendor_devices(collection) } {
+                    claimed.insert(identity);
+                    devices.extend(found);
+                }
+            }
+
+            for collection in &collections {
+                if claimed.contains(&(collection.vendor_id, collection.product_id)) {
+                    continue;
+                }
+                if let Some(device) = unsafe { read_battery_device(collection) } {
+                    devices.push(device);
+                }
+            }
+
+            Ok(devices)
         }
     }
 
@@ -303,26 +338,15 @@ mod windows_backend {
             let interface_number = parse_interface_number(&path);
             let parsed_identity = parse_vid_pid(&path);
             let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-            let mut handle = CreateFileW(
+            let handle = CreateFileW(
                 wide.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
+                0,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 null(),
                 OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
+                0,
                 0,
             );
-            if handle == INVALID_HANDLE_VALUE {
-                handle = CreateFileW(
-                    wide.as_ptr(),
-                    GENERIC_READ,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    null(),
-                    OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED,
-                    0,
-                );
-            }
             if handle == INVALID_HANDLE_VALUE {
                 // Some HID interfaces deny user-mode report access. Keep the
                 // discoverable identity and leave report sizes unknown instead
@@ -376,6 +400,181 @@ mod windows_backend {
         Ok(result)
     }
 
+    unsafe fn read_vendor_devices(collection: &HidCollection) -> Option<Vec<Device>> {
+        match drivers::protocol_for(collection)? {
+            drivers::HidProtocol::Rongyuan => read_rongyuan_receiver(collection),
+            drivers::HidProtocol::AjazzAjSeries => {
+                read_ajazz_mouse(collection).map(|device| vec![device])
+            }
+        }
+    }
+
+    unsafe fn read_ajazz_mouse(collection: &HidCollection) -> Option<Device> {
+        if collection.vendor_id != 0x3151
+            || collection.usage_page != 0xffff
+            || collection.usage != 0x0002
+            || collection.feature_report_length < 65
+        {
+            return None;
+        }
+
+        let wide: Vec<u16> = collection
+            .path
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            0,
+            0,
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+
+        let report_len = usize::from(collection.feature_report_length);
+        let mut request = vec![0u8; report_len];
+        request[1] = 0xf7;
+        if HidD_SetFeature(handle, request.as_ptr().cast(), report_len as u32) == 0 {
+            CloseHandle(handle);
+            return None;
+        }
+        thread::sleep(Duration::from_millis(30));
+
+        let mut response = vec![0u8; report_len];
+        response[0] = 0x05;
+        let read_ok = HidD_GetFeature(handle, response.as_mut_ptr().cast(), report_len as u32) != 0;
+        CloseHandle(handle);
+        if !read_ok {
+            return None;
+        }
+        let percentage = drivers::parse_ajazz_report(&response)?;
+        let name = if collection.product_id == 0x402d {
+            "Attack Shark R3"
+        } else {
+            "AJAZZ Wireless Mouse"
+        };
+
+        Some(Device {
+            id: DeviceId(format!(
+                "ajazz:{:04x}:{:04x}",
+                collection.vendor_id, collection.product_id
+            )),
+            name: name.into(),
+            custom_name: None,
+            manufacturer: Some("AJAZZ".into()),
+            model: Some(format!(
+                "{:04X}:{:04X}",
+                collection.vendor_id, collection.product_id
+            )),
+            kind: DeviceKind::Mouse,
+            connection: ConnectionType::Wireless24Ghz,
+            battery: BatteryState {
+                level: BatteryLevel::Percentage(percentage),
+                charging: false,
+                full: percentage == 100,
+                connection: ConnectionState::Connected,
+                last_updated: Some(SystemTime::now()),
+            },
+        })
+    }
+
+    unsafe fn read_rongyuan_receiver(collection: &HidCollection) -> Option<Vec<Device>> {
+        let wide: Vec<u16> = collection
+            .path
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            0,
+            0,
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+
+        let report_len = usize::from(collection.feature_report_length);
+        let mut status = None;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                thread::sleep(Duration::from_millis(100));
+            }
+            let mut request = vec![0u8; report_len];
+            request[1] = 0xf7;
+            if HidD_SetFeature(handle, request.as_ptr().cast(), report_len as u32) == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+            let mut response = vec![0u8; report_len];
+            if HidD_GetFeature(handle, response.as_mut_ptr().cast(), report_len as u32) != 0 {
+                status = drivers::parse_rongyuan_report(&response);
+                if status.is_some() {
+                    break;
+                }
+            }
+        }
+        CloseHandle(handle);
+
+        let status = status?;
+        let mut devices = Vec::new();
+        if let Some(percentage) = status.keyboard_percentage {
+            devices.push(rongyuan_device(
+                collection,
+                DeviceKind::Keyboard,
+                percentage,
+            ));
+        }
+        if let Some(percentage) = status.mouse_percentage {
+            devices.push(rongyuan_device(collection, DeviceKind::Mouse, percentage));
+        }
+        (!devices.is_empty()).then_some(devices)
+    }
+
+    fn rongyuan_device(collection: &HidCollection, kind: DeviceKind, percentage: u8) -> Device {
+        let suffix = if kind == DeviceKind::Keyboard {
+            "keyboard"
+        } else {
+            "mouse"
+        };
+        let name = match (collection.vendor_id, collection.product_id, kind) {
+            (0x3151, 0x402d, DeviceKind::Mouse) => "Attack Shark R3",
+            (0x3151, 0x5038, DeviceKind::Keyboard) => "MonsGeek Keyboard",
+            (_, _, DeviceKind::Keyboard) => "Wireless Keyboard",
+            _ => "Wireless Mouse",
+        };
+        Device {
+            id: DeviceId(format!(
+                "rongyuan:{:04x}:{:04x}:{suffix}",
+                collection.vendor_id, collection.product_id
+            )),
+            name: name.into(),
+            custom_name: None,
+            manufacturer: None,
+            model: Some(format!(
+                "{:04X}:{:04X}",
+                collection.vendor_id, collection.product_id
+            )),
+            kind,
+            connection: ConnectionType::Wireless24Ghz,
+            battery: BatteryState {
+                level: BatteryLevel::Percentage(percentage),
+                charging: false,
+                full: percentage == 100,
+                connection: ConnectionState::Connected,
+                last_updated: Some(SystemTime::now()),
+            },
+        }
+    }
+
     unsafe fn read_battery_device(collection: &HidCollection) -> Option<Device> {
         if collection.feature_report_length == 0 {
             return None;
@@ -387,11 +586,11 @@ mod windows_backend {
             .collect();
         let handle = CreateFileW(
             wide.as_ptr(),
-            GENERIC_READ,
+            0,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             null(),
             OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED,
+            0,
             0,
         );
         if handle == INVALID_HANDLE_VALUE {
@@ -520,11 +719,18 @@ mod tests {
         assert_eq!(parse_vid_pid(p), Some((0x046d, 0xc548)));
         assert_eq!(parse_interface_number(p), Some(1));
     }
+
+    #[test]
+    fn parses_bluetooth_hid_identity() {
+        let p = r#"\\?\hid#{service}_dev_vid&023151_pid&402c_rev&0300&col06#{guid}"#;
+        assert_eq!(parse_vid_pid(p), Some((0x3151, 0x402c)));
+    }
     #[test]
     fn rejects_incomplete_identity() {
         assert_eq!(parse_vid_pid("hid#vid_1234"), None);
         assert_eq!(parse_interface_number("hid#vid_1234&mi_"), None);
     }
+
     #[test]
     fn vendor_defined_usage_is_detected() {
         let c = HidCollection {
