@@ -92,7 +92,6 @@ fn refresh_snapshot() -> windows_tray::AppSnapshot {
                     kind: device.kind,
                     percentage: device.battery.level.percentage(),
                     charging: device.battery.charging,
-                    full: device.battery.full,
                 },
                 format!("{} {level}", device_icon(device.kind)),
             )

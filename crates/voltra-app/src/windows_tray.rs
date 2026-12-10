@@ -28,7 +28,6 @@ pub struct TaskbarItem {
     pub kind: DeviceKind,
     pub percentage: Option<u8>,
     pub charging: bool,
-    pub full: bool,
 }
 
 impl AppSnapshot {
@@ -55,6 +54,8 @@ impl AppSnapshot {
 
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const WM_DESTROY: u32 = 0x0002;
+const WM_CLOSE: u32 = 0x0010;
+const WM_NCDESTROY: u32 = 0x0082;
 const WM_PAINT: u32 = 0x000f;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_NULL: u32 = 0x0000;
@@ -112,28 +113,33 @@ const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_SHOWWINDOW: u32 = 0x0040;
 const GWL_STYLE: i32 = -16;
 const DT_CENTER: u32 = 0x0001;
+const DT_RIGHT: u32 = 0x0002;
 const DT_VCENTER: u32 = 0x0004;
 const DT_SINGLELINE: u32 = 0x0020;
 const DT_NOPREFIX: u32 = 0x0800;
 const TRANSPARENT: i32 = 1;
 const COLOR_KEY: u32 = 0x0003_0201;
 const TEXT_COLOR: u32 = 0x00ff_ffff;
+const SECONDARY_TEXT_COLOR: u32 = 0x00d4_d4d4;
 const LOW_BATTERY_COLOR: u32 = 0x0000_66ff;
 const CHARGING_COLOR: u32 = 0x00e8_c962;
-const FULL_BATTERY_COLOR: u32 = 0x0055_cc66;
 const PS_SOLID: i32 = 0;
 const NULL_BRUSH: i32 = 5;
 // Windows 11 keeps the overflow chevron inside a wider notification host.
 // Move the widget slightly into that host so it sits beside the chevron
 // instead of leaving the host's internal leading space between them.
 const TASKBAR_TRAY_INSET: i32 = 24;
-const TASKBAR_ITEM_GAP: i32 = 6;
+const TASKBAR_ITEM_GAP: i32 = 14;
 const TASKBAR_RECOVERY_INTERVAL_MS: u32 = 1_000;
+const SUMMARY_WINDOW_WIDTH: i32 = 400;
+const SUMMARY_HEADER_HEIGHT: i32 = 52;
+const SUMMARY_ROW_HEIGHT: i32 = 34;
 const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: Handle = -4;
 
 static REFRESH_CALLBACK: OnceLock<RefreshCallback> = OnceLock::new();
 static CURRENT_SNAPSHOT: OnceLock<Mutex<AppSnapshot>> = OnceLock::new();
 static TASKBAR_WIDGET: OnceLock<Mutex<Handle>> = OnceLock::new();
+static SUMMARY_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static APP_INSTANCE: AtomicIsize = AtomicIsize::new(0);
 static APP_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
@@ -300,6 +306,8 @@ unsafe extern "system" {
     fn BeginPaint(hwnd: Handle, paint: *mut PaintStruct) -> Handle;
     fn EndPaint(hwnd: Handle, paint: *const PaintStruct) -> i32;
     fn FillRect(device_context: Handle, rect: *const Rect, brush: Handle) -> i32;
+    fn ShowWindow(hwnd: Handle, command: i32) -> i32;
+    fn UpdateWindow(hwnd: Handle) -> i32;
     fn PostQuitMessage(exit_code: i32);
     fn GetMessageW(message: *mut Message, hwnd: Handle, min: u32, max: u32) -> i32;
     fn TranslateMessage(message: *const Message) -> i32;
@@ -440,6 +448,10 @@ unsafe fn run_native(interval: Duration) -> Result<(), String> {
         CloseHandle(instance_mutex);
         return Err("failed to register the taskbar widget".into());
     }
+    if !register_summary_window_class(instance) {
+        CloseHandle(instance_mutex);
+        return Err("failed to register the summary window".into());
+    }
     let hwnd = CreateWindowExW(
         0,
         class_name.as_ptr(),
@@ -541,6 +553,7 @@ unsafe extern "system" fn window_proc(
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_ID);
             KillTimer(hwnd, TASKBAR_TIMER_ID);
+            close_summary_window();
             destroy_taskbar_widget();
             unregister_power_notifications();
             delete_tray_icon(hwnd);
@@ -610,6 +623,287 @@ unsafe fn refresh_snapshot(hwnd: Handle) {
 }
 
 unsafe fn show_summary(hwnd: Handle) {
+    let existing = SUMMARY_WINDOW.load(Ordering::Relaxed);
+    if existing != 0 && IsWindow(existing) != 0 {
+        SetForegroundWindow(existing);
+        ShowWindow(existing, 1);
+        InvalidateRect(existing, null(), 0);
+        UpdateWindow(existing);
+        return;
+    }
+
+    let mut point = Point { x: 0, y: 0 };
+    GetCursorPos(&mut point);
+    let shell_class = wide("Shell_TrayWnd");
+    let shell = FindWindowW(shell_class.as_ptr(), null());
+    let dpi = if shell == 0 {
+        96
+    } else {
+        GetDpiForWindow(shell).max(96) as i32
+    };
+    let row_count = CURRENT_SNAPSHOT
+        .get()
+        .map(|state| {
+            state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .summary
+                .lines()
+                .count()
+                .clamp(1, 6) as i32
+        })
+        .unwrap_or(1);
+    let width = SUMMARY_WINDOW_WIDTH.saturating_mul(dpi) / 96;
+    let height_at_96 = SUMMARY_HEADER_HEIGHT
+        .saturating_add(16)
+        .saturating_add(SUMMARY_ROW_HEIGHT.saturating_mul(row_count));
+    let height = height_at_96.saturating_mul(dpi) / 96;
+    let (x, y) = summary_window_position(shell, point, width, height, dpi);
+    let class_name = wide("VoltraSummaryWindow");
+    let title = wide("Voltra");
+    let window = CreateWindowExW(
+        WS_EX_TOOLWINDOW,
+        class_name.as_ptr(),
+        title.as_ptr(),
+        WS_POPUP | WS_VISIBLE,
+        x,
+        y,
+        width,
+        height,
+        hwnd,
+        0,
+        APP_INSTANCE.load(Ordering::Relaxed),
+        null(),
+    );
+    if window == 0 {
+        return;
+    }
+    SUMMARY_WINDOW.store(window, Ordering::Relaxed);
+    SetForegroundWindow(window);
+    ShowWindow(window, 1);
+    UpdateWindow(window);
+}
+
+unsafe fn summary_window_position(
+    shell: Handle,
+    cursor: Point,
+    width: i32,
+    height: i32,
+    dpi: i32,
+) -> (i32, i32) {
+    let margin = 8_i32.saturating_mul(dpi) / 96;
+    let mut shell_rect: Rect = zeroed();
+    if shell == 0 || GetWindowRect(shell, &mut shell_rect) == 0 {
+        return (cursor.x - width / 2, cursor.y - height - margin);
+    }
+
+    let min_x = shell_rect.left.saturating_add(margin);
+    let max_x = shell_rect
+        .right
+        .saturating_sub(width)
+        .saturating_sub(margin);
+    let x = if min_x <= max_x {
+        (cursor.x - width / 2).clamp(min_x, max_x)
+    } else {
+        cursor.x - width / 2
+    };
+    let y = if shell_rect.top > height + margin {
+        shell_rect.top - height - margin
+    } else {
+        shell_rect.bottom + margin
+    };
+    (x, y)
+}
+
+unsafe fn register_summary_window_class(instance: Handle) -> bool {
+    let class_name = wide("VoltraSummaryWindow");
+    let class = WindowClass {
+        style: 0,
+        window_proc: Some(summary_window_proc),
+        class_extra: 0,
+        window_extra: 0,
+        instance,
+        icon: LoadIconW(0, IDI_APPLICATION as *const u16),
+        cursor: LoadCursorW(0, IDI_APPLICATION as *const u16),
+        background: 0,
+        menu_name: null(),
+        class_name: class_name.as_ptr(),
+    };
+    RegisterClassW(&class) != 0
+}
+
+unsafe fn close_summary_window() {
+    let summary = SUMMARY_WINDOW.swap(0, Ordering::Relaxed);
+    if summary != 0 && IsWindow(summary) != 0 {
+        DestroyWindow(summary);
+    }
+}
+
+unsafe extern "system" fn summary_window_proc(
+    hwnd: Handle,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    match message {
+        WM_PAINT => {
+            paint_summary_window(hwnd);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_LBUTTONUP => {
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            let x = (lparam as u16) as i32;
+            let y = ((lparam >> 16) as u16) as i32;
+            let mut client: Rect = zeroed();
+            GetClientRect(hwnd, &mut client);
+            let close_size = 40_i32.saturating_mul(dpi) / 96;
+            if x >= client.right - close_size && y <= close_size {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_NCDESTROY => {
+            if SUMMARY_WINDOW.load(Ordering::Relaxed) == hwnd {
+                SUMMARY_WINDOW.store(0, Ordering::Relaxed);
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        _ => DefWindowProcW(hwnd, message, wparam, lparam),
+    }
+}
+
+unsafe fn paint_summary_window(hwnd: Handle) {
+    let mut paint: PaintStruct = zeroed();
+    let device_context = BeginPaint(hwnd, &mut paint);
+    if device_context == 0 {
+        return;
+    }
+
+    let mut client: Rect = zeroed();
+    GetClientRect(hwnd, &mut client);
+    let background = CreateSolidBrush(0x0020_2024);
+    if background != 0 {
+        FillRect(device_context, &client, background);
+        DeleteObject(background);
+    }
+
+    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+    let scale = |value: i32| value.saturating_mul(dpi) / 96;
+    let header_height = scale(SUMMARY_HEADER_HEIGHT);
+    let header = CreateSolidBrush(0x0028_282c);
+    if header != 0 {
+        let header_rect = Rect {
+            left: 0,
+            top: 0,
+            right: client.right,
+            bottom: header_height,
+        };
+        FillRect(device_context, &header_rect, header);
+        DeleteObject(header);
+    }
+
+    let face = wide("Segoe UI");
+    let title_font = CreateFontW(
+        -scale(17),
+        0,
+        0,
+        0,
+        600,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        face.as_ptr(),
+    );
+    let body_font = CreateFontW(
+        -scale(15),
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        face.as_ptr(),
+    );
+    let previous_font = if title_font == 0 {
+        0
+    } else {
+        SelectObject(device_context, title_font)
+    };
+    SetBkMode(device_context, TRANSPARENT);
+    SetTextColor(device_context, TEXT_COLOR);
+    let heading = wide("Voltra");
+    let mut heading_rect = Rect {
+        left: scale(18),
+        top: 0,
+        right: client.right - scale(52),
+        bottom: header_height,
+    };
+    DrawTextW(
+        device_context,
+        heading.as_ptr(),
+        -1,
+        &mut heading_rect,
+        DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+
+    let line_pen = CreatePen(PS_SOLID, scale(1).max(1), 0x0043_4348);
+    let previous_pen = if line_pen == 0 {
+        0
+    } else {
+        SelectObject(device_context, line_pen)
+    };
+    MoveToEx(device_context, 0, header_height - 1, null_mut());
+    LineTo(device_context, client.right, header_height - 1);
+
+    let close_pen = CreatePen(PS_SOLID, scale(2).max(1), SECONDARY_TEXT_COLOR);
+    if close_pen != 0 {
+        SelectObject(device_context, close_pen);
+    }
+    let close_center_x = client.right - scale(20);
+    let close_center_y = header_height / 2;
+    let close_radius = scale(5);
+    MoveToEx(
+        device_context,
+        close_center_x - close_radius,
+        close_center_y - close_radius,
+        null_mut(),
+    );
+    LineTo(
+        device_context,
+        close_center_x + close_radius,
+        close_center_y + close_radius,
+    );
+    MoveToEx(
+        device_context,
+        close_center_x + close_radius,
+        close_center_y - close_radius,
+        null_mut(),
+    );
+    LineTo(
+        device_context,
+        close_center_x - close_radius,
+        close_center_y + close_radius,
+    );
+
+    if body_font != 0 {
+        SelectObject(device_context, body_font);
+    }
     let summary = CURRENT_SNAPSHOT
         .get()
         .map(|state| {
@@ -620,9 +914,65 @@ unsafe fn show_summary(hwnd: Handle) {
                 .clone()
         })
         .unwrap_or_else(|| "No battery data available.".into());
-    let text = wide(&summary);
-    let title = wide("Voltra");
-    MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), MB_OK);
+    let mut top = header_height + scale(8);
+    for line in summary.lines().take(6) {
+        let bottom = top + scale(SUMMARY_ROW_HEIGHT);
+        let (name, value) = line.rsplit_once(": ").unwrap_or((line, ""));
+        let name_text = wide(name);
+        let value_text = wide(value);
+        let mut name_rect = Rect {
+            left: scale(18),
+            top,
+            right: client.right - scale(92),
+            bottom,
+        };
+        SetTextColor(device_context, SECONDARY_TEXT_COLOR);
+        DrawTextW(
+            device_context,
+            name_text.as_ptr(),
+            -1,
+            &mut name_rect,
+            DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        if !value.is_empty() {
+            let mut value_rect = Rect {
+                left: client.right - scale(90),
+                top,
+                right: client.right - scale(18),
+                bottom,
+            };
+            SetTextColor(device_context, TEXT_COLOR);
+            DrawTextW(
+                device_context,
+                value_text.as_ptr(),
+                -1,
+                &mut value_rect,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+        top = bottom;
+    }
+
+    if previous_font != 0 {
+        SelectObject(device_context, previous_font);
+    }
+    if previous_pen != 0 {
+        SelectObject(device_context, previous_pen);
+    }
+    if line_pen != 0 {
+        DeleteObject(line_pen);
+    }
+    if close_pen != 0 {
+        DeleteObject(close_pen);
+    }
+    if title_font != 0 {
+        DeleteObject(title_font);
+    }
+    if body_font != 0 {
+        DeleteObject(body_font);
+    }
+    EndPaint(hwnd, &paint);
 }
 
 unsafe fn show_context_menu(hwnd: Handle) {
@@ -1024,8 +1374,6 @@ const DT_LEFT: u32 = 0x0000;
 fn item_color(item: TaskbarItem) -> u32 {
     if item.charging {
         CHARGING_COLOR
-    } else if item.full {
-        FULL_BATTERY_COLOR
     } else if item.percentage.is_some_and(|value| value <= 15) {
         LOW_BATTERY_COLOR
     } else {
