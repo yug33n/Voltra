@@ -144,6 +144,7 @@ mod tests {
     fn collection(vendor_id: u16, product_id: u16, feature_report_length: u16) -> HidCollection {
         HidCollection {
             path: String::new(),
+            instance_id: None,
             vendor_id,
             product_id,
             interface_number: Some(2),

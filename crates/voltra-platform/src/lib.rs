@@ -369,6 +369,34 @@ mod tests {
     }
 
     #[test]
+    fn composite_source_keeps_mouse_and_headphones_together() {
+        let mut mouse = device(70);
+        mouse.id = DeviceId("bluetooth:mouse".into());
+        mouse.kind = DeviceKind::Mouse;
+        mouse.model = Some("3151:402C".into());
+        let mut headphones = device(80);
+        headphones.id = DeviceId("bluetooth:headphones".into());
+        headphones.kind = DeviceKind::Headphones;
+        headphones.model = Some("headset-model".into());
+        let first = SequenceSource {
+            snapshots: [Ok(vec![mouse])].into(),
+        };
+        let second = SequenceSource {
+            snapshots: [Ok(vec![headphones])].into(),
+        };
+        let mut source = CompositeDeviceSource::new(first, second);
+
+        let devices = source.refresh().expect("both devices should be retained");
+        assert_eq!(devices.len(), 2);
+        assert!(devices.iter().any(|item| item.kind == DeviceKind::Mouse));
+        assert!(
+            devices
+                .iter()
+                .any(|item| item.kind == DeviceKind::Headphones)
+        );
+    }
+
+    #[test]
     fn poller_respects_interval_after_success() {
         let start = Instant::now();
         let source = SequenceSource {

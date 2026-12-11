@@ -70,6 +70,8 @@ const WM_LBUTTONUP: u32 = 0x0202;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_MOUSELEAVE: u32 = 0x02a3;
+const WM_DRAWITEM: u32 = 0x002b;
+const WM_MEASUREITEM: u32 = 0x002c;
 const WM_USER: u32 = 0x0400;
 const WM_APP: u32 = 0x8000;
 const TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -85,9 +87,10 @@ const NIF_TIP: u32 = 4;
 const NIF_SHOWTIP: u32 = 0x80;
 const NOTIFYICON_VERSION_4: u32 = 4;
 
-const MF_STRING: u32 = 0;
 const MF_CHECKED: u32 = 0x0008;
-const MF_SEPARATOR: u32 = 0x0800;
+const MF_DISABLED: u32 = 0x0002;
+const MF_OWNERDRAW: u32 = 0x0100;
+const MIM_BACKGROUND: u32 = 0x0000_0002;
 const TPM_RIGHTBUTTON: u32 = 0x0002;
 const TPM_NONOTIFY: u32 = 0x0080;
 const TPM_RETURNCMD: u32 = 0x0100;
@@ -102,6 +105,7 @@ const CMD_REFRESH: usize = 1002;
 const CMD_EXIT: usize = 1003;
 const CMD_TOGGLE_WIDGET: usize = 1004;
 const CMD_TOGGLE_CHARGING: usize = 1005;
+const CMD_SEPARATOR: usize = 1006;
 
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
@@ -133,6 +137,8 @@ const LOW_BATTERY_COLOR: u32 = 0x0000_66ff;
 const CHARGING_COLOR: u32 = 0x00e8_c962;
 const PS_SOLID: i32 = 0;
 const NULL_BRUSH: i32 = 5;
+const ODS_SELECTED: u32 = 0x0001;
+const ODS_CHECKED: u32 = 0x0008;
 // Windows 11 keeps the overflow chevron inside a wider notification host.
 // Move the widget slightly into that host so it sits beside the chevron
 // instead of leaving the host's internal leading space between them.
@@ -144,7 +150,8 @@ const SUMMARY_HEADER_HEIGHT: i32 = 52;
 const SUMMARY_ROW_HEIGHT: i32 = 34;
 const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: Handle = -4;
 
-static REFRESH_CALLBACK: OnceLock<RefreshCallback> = OnceLock::new();
+static POLL: OnceLock<std::sync::mpsc::SyncSender<Handle>> = OnceLock::new();
+const WM_READY: u32 = 0x8000 + 408;
 static CURRENT_SNAPSHOT: OnceLock<Mutex<AppSnapshot>> = OnceLock::new();
 static CURRENT_SETTINGS: OnceLock<Mutex<AppSettings>> = OnceLock::new();
 static TASKBAR_WIDGET: OnceLock<Mutex<Handle>> = OnceLock::new();
@@ -155,6 +162,7 @@ static APP_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
 static POWER_SOURCE_NOTIFICATION: AtomicIsize = AtomicIsize::new(0);
 static BATTERY_NOTIFICATION: AtomicIsize = AtomicIsize::new(0);
+static APP_ICON: AtomicIsize = AtomicIsize::new(0);
 
 const GUID_ACDC_POWER_SOURCE: Guid = Guid {
     data1: 0x5d3e9a59,
@@ -245,6 +253,40 @@ struct TrackMouseEventData {
 }
 
 #[repr(C)]
+struct MeasureItemStruct {
+    control_type: u32,
+    control_id: u32,
+    item_id: u32,
+    item_width: u32,
+    item_height: u32,
+    item_data: usize,
+}
+
+#[repr(C)]
+struct DrawItemStruct {
+    control_type: u32,
+    control_id: u32,
+    item_id: u32,
+    item_action: u32,
+    item_state: u32,
+    hwnd_item: Handle,
+    device_context: Handle,
+    item_rect: Rect,
+    item_data: usize,
+}
+
+#[repr(C)]
+struct MenuInfo {
+    size: u32,
+    mask: u32,
+    style: u32,
+    max_height: u32,
+    background: Handle,
+    context_help_id: u32,
+    menu_data: usize,
+}
+
+#[repr(C)]
 struct Message {
     hwnd: Handle,
     message: u32,
@@ -332,8 +374,19 @@ unsafe extern "system" {
     fn TranslateMessage(message: *const Message) -> i32;
     fn DispatchMessageW(message: *const Message) -> isize;
     fn LoadIconW(instance: Handle, icon_name: *const u16) -> Handle;
+    fn CreateIcon(
+        instance: Handle,
+        width: i32,
+        height: i32,
+        planes: u8,
+        bits_pixel: u8,
+        and_mask: *const u8,
+        xor_mask: *const u8,
+    ) -> Handle;
+    fn DestroyIcon(icon: Handle) -> i32;
     fn LoadCursorW(instance: Handle, cursor_name: *const u16) -> Handle;
     fn CreatePopupMenu() -> Handle;
+    fn SetMenuInfo(menu: Handle, info: *const MenuInfo) -> i32;
     fn AppendMenuW(menu: Handle, flags: u32, id: usize, text: *const u16) -> i32;
     fn DestroyMenu(menu: Handle) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
@@ -417,12 +470,26 @@ pub fn run(
     interval: Duration,
     settings: AppSettings,
 ) -> Result<(), String> {
-    REFRESH_CALLBACK
-        .set(refresh)
-        .map_err(|_| "tray callback is already initialized".to_string())?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Handle>(1);
+    POLL.set(tx)
+        .map_err(|_| "poller already initialized".to_string())?;
     CURRENT_SNAPSHOT
-        .set(Mutex::new(refresh()))
+        .set(Mutex::new(AppSnapshot::new("Scanning devices…", "Voltra")))
         .map_err(|_| "tray state is already initialized".to_string())?;
+    std::thread::Builder::new()
+        .name("accessory-poll".into())
+        .spawn(move || {
+            while let Ok(hwnd) = rx.recv() {
+                let snapshot = refresh();
+                if let Some(state) = CURRENT_SNAPSHOT.get() {
+                    *state.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+                }
+                unsafe {
+                    PostMessageW(hwnd, WM_READY, 0, 0);
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
     CURRENT_SETTINGS
         .set(Mutex::new(settings))
         .map_err(|_| "settings are already initialized".to_string())?;
@@ -460,7 +527,7 @@ unsafe fn run_native(interval: Duration) -> Result<(), String> {
         class_extra: 0,
         window_extra: 0,
         instance,
-        icon: LoadIconW(0, IDI_APPLICATION as *const u16),
+        icon: app_icon(),
         cursor: 0,
         background: 0,
         menu_name: null(),
@@ -498,6 +565,7 @@ unsafe fn run_native(interval: Duration) -> Result<(), String> {
     }
     APP_WINDOW.store(hwnd, Ordering::Relaxed);
     register_power_notifications(hwnd);
+    refresh_snapshot(hwnd);
     let taskbar_created = wide("TaskbarCreated");
     TASKBAR_CREATED_MESSAGE.store(
         RegisterWindowMessageW(taskbar_created.as_ptr()),
@@ -539,6 +607,30 @@ unsafe extern "system" fn window_proc(
     match message {
         WM_COMMAND => {
             handle_command(hwnd, wparam & 0xffff);
+            0
+        }
+        WM_MEASUREITEM if lparam != 0 => {
+            let measure = &mut *(lparam as *mut MeasureItemStruct);
+            measure.item_width = 430;
+            measure.item_height = if measure.item_id as usize == CMD_SEPARATOR {
+                16
+            } else {
+                54
+            };
+            1
+        }
+        WM_DRAWITEM if lparam != 0 => {
+            draw_menu_item(&*(lparam as *const DrawItemStruct));
+            1
+        }
+        WM_READY => {
+            modify_tray_tip(hwnd);
+            ensure_taskbar_widget();
+            invalidate_taskbar_widget();
+            let summary = SUMMARY_WINDOW.load(Ordering::Relaxed);
+            if summary != 0 {
+                InvalidateRect(summary, null(), 1);
+            }
             0
         }
         WM_TIMER if wparam == TIMER_ID => {
@@ -583,6 +675,10 @@ unsafe extern "system" fn window_proc(
             destroy_taskbar_widget();
             unregister_power_notifications();
             delete_tray_icon(hwnd);
+            let icon = APP_ICON.swap(0, Ordering::Relaxed);
+            if icon != 0 {
+                DestroyIcon(icon);
+            }
             APP_WINDOW.store(0, Ordering::Relaxed);
             PostQuitMessage(0);
             0
@@ -683,16 +779,9 @@ fn update_settings(update: impl FnOnce(&mut AppSettings)) {
 }
 
 unsafe fn refresh_snapshot(hwnd: Handle) {
-    let Some(refresh) = REFRESH_CALLBACK.get() else {
-        return;
-    };
-    let snapshot = refresh();
-    if let Some(state) = CURRENT_SNAPSHOT.get() {
-        *state.lock().unwrap_or_else(|error| error.into_inner()) = snapshot;
+    if let Some(tx) = POLL.get() {
+        let _ = tx.try_send(hwnd);
     }
-    modify_tray_tip(hwnd);
-    ensure_taskbar_widget();
-    invalidate_taskbar_widget();
 }
 
 unsafe fn show_summary(hwnd: Handle) {
@@ -796,7 +885,7 @@ unsafe fn register_summary_window_class(instance: Handle) -> bool {
         class_extra: 0,
         window_extra: 0,
         instance,
-        icon: LoadIconW(0, IDI_APPLICATION as *const u16),
+        icon: app_icon(),
         cursor: LoadCursorW(0, IDI_APPLICATION as *const u16),
         background: 0,
         menu_name: null(),
@@ -1085,29 +1174,37 @@ unsafe fn show_context_menu(hwnd: Handle) {
     if menu == 0 {
         return;
     }
-    let open = wide("Open");
-    let refresh = wide("Refresh");
-    let widget = wide("Show taskbar widget");
-    let charging = wide("Highlight charging");
-    let exit = wide("Exit");
-    AppendMenuW(menu, MF_STRING, CMD_OPEN, open.as_ptr());
-    AppendMenuW(menu, MF_STRING, CMD_REFRESH, refresh.as_ptr());
-    let widget_flags = MF_STRING
+    let menu_brush = CreateSolidBrush(0x00252427);
+    if menu_brush != 0 {
+        let info = MenuInfo {
+            size: size_of::<MenuInfo>() as u32,
+            mask: MIM_BACKGROUND,
+            style: 0,
+            max_height: 0,
+            background: menu_brush,
+            context_help_id: 0,
+            menu_data: 0,
+        };
+        SetMenuInfo(menu, &info);
+    }
+    AppendMenuW(menu, MF_OWNERDRAW, CMD_OPEN, null());
+    AppendMenuW(menu, MF_OWNERDRAW, CMD_REFRESH, null());
+    let widget_flags = MF_OWNERDRAW
         | if taskbar_widget_enabled() {
             MF_CHECKED
         } else {
             0
         };
-    let charging_flags = MF_STRING
+    let charging_flags = MF_OWNERDRAW
         | if charging_highlight_enabled() {
             MF_CHECKED
         } else {
             0
         };
-    AppendMenuW(menu, widget_flags, CMD_TOGGLE_WIDGET, widget.as_ptr());
-    AppendMenuW(menu, charging_flags, CMD_TOGGLE_CHARGING, charging.as_ptr());
-    AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    AppendMenuW(menu, MF_STRING, CMD_EXIT, exit.as_ptr());
+    AppendMenuW(menu, widget_flags, CMD_TOGGLE_WIDGET, null());
+    AppendMenuW(menu, charging_flags, CMD_TOGGLE_CHARGING, null());
+    AppendMenuW(menu, MF_OWNERDRAW | MF_DISABLED, CMD_SEPARATOR, null());
+    AppendMenuW(menu, MF_OWNERDRAW, CMD_EXIT, null());
 
     let mut point = Point { x: 0, y: 0 };
     GetCursorPos(&mut point);
@@ -1126,13 +1223,230 @@ unsafe fn show_context_menu(hwnd: Handle) {
     }
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
+    if menu_brush != 0 {
+        DeleteObject(menu_brush);
+    }
+}
+
+unsafe fn draw_menu_item(item: &DrawItemStruct) {
+    let selected = item.item_state & ODS_SELECTED != 0;
+    let checked = item.item_state & ODS_CHECKED != 0;
+    let background = if selected { 0x0039363e } else { 0x00252427 };
+    let brush = CreateSolidBrush(background);
+    if brush != 0 {
+        FillRect(item.device_context, &item.item_rect, brush);
+        DeleteObject(brush);
+    }
+
+    if item.item_id as usize == CMD_SEPARATOR {
+        let line_pen = CreatePen(PS_SOLID, 1, 0x00686360);
+        let previous_pen = if line_pen != 0 {
+            SelectObject(item.device_context, line_pen)
+        } else {
+            0
+        };
+        let y = (item.item_rect.top + item.item_rect.bottom) / 2;
+        MoveToEx(item.device_context, item.item_rect.left + 32, y, null_mut());
+        LineTo(item.device_context, item.item_rect.right - 16, y);
+        if previous_pen != 0 {
+            SelectObject(item.device_context, previous_pen);
+        }
+        if line_pen != 0 {
+            DeleteObject(line_pen);
+        }
+        return;
+    }
+
+    let label = match item.item_id as usize {
+        CMD_OPEN => "Open",
+        CMD_REFRESH => "Refresh",
+        CMD_TOGGLE_WIDGET => "Show taskbar widget",
+        CMD_TOGGLE_CHARGING => "Highlight charging",
+        CMD_EXIT => "Exit",
+        _ => "",
+    };
+    let label_wide = wide(label);
+    let mut text_rect = item.item_rect;
+    text_rect.left += 56;
+    text_rect.right -= 18;
+    let text_color = 0x00f2f2f2;
+    SetBkMode(item.device_context, TRANSPARENT);
+    SetTextColor(item.device_context, text_color);
+    let font = CreateFontW(
+        -21,
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        wide("Segoe UI").as_ptr(),
+    );
+    let previous_font = if font != 0 {
+        SelectObject(item.device_context, font)
+    } else {
+        0
+    };
+    DrawTextW(
+        item.device_context,
+        label_wide.as_ptr(),
+        -1,
+        &mut text_rect,
+        DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    if checked {
+        let pen = CreatePen(PS_SOLID, 2, 0x00e8c962);
+        let previous_pen = if pen != 0 {
+            SelectObject(item.device_context, pen)
+        } else {
+            0
+        };
+        let x = item.item_rect.left + 24;
+        let y = (item.item_rect.top + item.item_rect.bottom) / 2;
+        MoveToEx(item.device_context, x - 5, y, null_mut());
+        LineTo(item.device_context, x - 1, y + 4);
+        LineTo(item.device_context, x + 7, y - 5);
+        if previous_pen != 0 {
+            SelectObject(item.device_context, previous_pen);
+        }
+        if pen != 0 {
+            DeleteObject(pen);
+        }
+    }
+    if previous_font != 0 {
+        SelectObject(item.device_context, previous_font);
+    }
+    if font != 0 {
+        DeleteObject(font);
+    }
+}
+
+unsafe fn app_icon() -> Handle {
+    let existing = APP_ICON.load(Ordering::Relaxed);
+    if existing != 0 {
+        return existing;
+    }
+    const ICON_SIZE: usize = 32;
+    let mut color = [0u8; ICON_SIZE * ICON_SIZE * 4];
+    let mut mask = [0xffu8; ICON_SIZE * ICON_SIZE / 8];
+
+    for y in 0..ICON_SIZE {
+        for x in 0..ICON_SIZE {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let dx = px - 16.0;
+            let dy = py - 16.0;
+            let radius = (dx * dx + dy * dy).sqrt();
+            let inside = radius <= 14.0;
+            if !inside {
+                continue;
+            }
+
+            let mask_index = y * 4 + x / 8;
+            mask[mask_index] &= !(0x80 >> (x % 8));
+
+            let first_stroke = distance_to_segment(px, py, 8.0, 8.5, 16.0, 23.5);
+            let second_stroke = distance_to_segment(px, py, 24.0, 8.5, 16.0, 23.5);
+            let stroke_distance = first_stroke.min(second_stroke);
+            let offset = (y * ICON_SIZE + x) * 4;
+
+            if stroke_distance <= 2.35 {
+                let position = x as f32 / (ICON_SIZE - 1) as f32;
+                let (red, green, blue) = if position < 0.5 {
+                    let blend = position * 2.0;
+                    (
+                        0xff,
+                        lerp_channel(0xf4, 0xd5, blend),
+                        lerp_channel(0xc2, 0x4a, blend),
+                    )
+                } else {
+                    let blend = (position - 0.5) * 2.0;
+                    (
+                        0xff,
+                        lerp_channel(0xd5, 0xb3, blend),
+                        lerp_channel(0x4a, 0x00, blend),
+                    )
+                };
+                color[offset] = blue;
+                color[offset + 1] = green;
+                color[offset + 2] = red;
+            } else if stroke_distance <= 3.05 {
+                color[offset] = 0x29;
+                color[offset + 1] = 0x25;
+                color[offset + 2] = 0x23;
+            } else {
+                let shade = 0x4au8.saturating_sub(((y * 0x16) / 31) as u8);
+                if radius >= 13.0 {
+                    color[offset] = 0x69;
+                    color[offset + 1] = 0x64;
+                    color[offset + 2] = 0x60;
+                } else {
+                    color[offset] = shade.saturating_add(8);
+                    color[offset + 1] = shade.saturating_add(3);
+                    color[offset + 2] = shade;
+                }
+            }
+            color[offset + 3] = 0xff;
+        }
+    }
+
+    let created = CreateIcon(
+        0,
+        ICON_SIZE as i32,
+        ICON_SIZE as i32,
+        1,
+        32,
+        mask.as_ptr(),
+        color.as_ptr(),
+    );
+    if created == 0 {
+        return LoadIconW(0, IDI_APPLICATION as *const u16);
+    }
+    match APP_ICON.compare_exchange(0, created, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => created,
+        Err(existing) => {
+            DestroyIcon(created);
+            existing
+        }
+    }
+}
+
+fn lerp_channel(start: u8, end: u8, amount: f32) -> u8 {
+    (start as f32 + (end as f32 - start as f32) * amount).round() as u8
+}
+
+fn distance_to_segment(
+    point_x: f32,
+    point_y: f32,
+    start_x: f32,
+    start_y: f32,
+    end_x: f32,
+    end_y: f32,
+) -> f32 {
+    let segment_x = end_x - start_x;
+    let segment_y = end_y - start_y;
+    let length_squared = segment_x * segment_x + segment_y * segment_y;
+    let projection = (((point_x - start_x) * segment_x + (point_y - start_y) * segment_y)
+        / length_squared)
+        .clamp(0.0, 1.0);
+    let nearest_x = start_x + projection * segment_x;
+    let nearest_y = start_y + projection * segment_y;
+    let dx = point_x - nearest_x;
+    let dy = point_y - nearest_y;
+    (dx * dx + dy * dy).sqrt()
 }
 
 unsafe fn add_tray_icon(hwnd: Handle) -> bool {
     let mut data = tray_data(hwnd);
     data.flags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     data.callback_message = TRAY_CALLBACK;
-    data.icon = LoadIconW(0, IDI_APPLICATION as *const u16);
+    data.icon = app_icon();
     set_tip(&mut data);
     if Shell_NotifyIconW(NIM_ADD, &mut data) == 0 {
         return false;
@@ -1172,7 +1486,7 @@ unsafe fn register_taskbar_widget_class(instance: Handle) -> bool {
         class_extra: 0,
         window_extra: 0,
         instance,
-        icon: 0,
+        icon: app_icon(),
         cursor: LoadCursorW(0, IDI_APPLICATION as *const u16),
         background: 0,
         menu_name: null(),
@@ -1296,7 +1610,9 @@ unsafe fn position_taskbar_widget(
     }
 
     let dpi = GetDpiForWindow(shell).max(96) as i32;
-    let width = desired_widget_width(dpi);
+    let minimum_width = 72_i32.saturating_mul(dpi) / 96;
+    let maximum_width = (taskbar_width / 4).max(minimum_width);
+    let width = desired_widget_width(dpi).min(maximum_width);
     let gap = TASKBAR_ITEM_GAP.saturating_mul(dpi) / 96;
     let anchor_left = if overflow_button != 0 {
         let mut button_rect: Rect = zeroed();
@@ -1341,7 +1657,7 @@ fn desired_widget_width(dpi: i32) -> i32 {
             .map(|kind| icon_width_at_96_dpi(kind) + 65)
             .sum::<i32>()
     };
-    width_at_96_dpi.clamp(72, 360).saturating_mul(dpi) / 96
+    width_at_96_dpi.clamp(72, 600).saturating_mul(dpi) / 96
 }
 
 unsafe fn destroy_taskbar_widget() {
@@ -1459,14 +1775,38 @@ unsafe fn paint_taskbar_widget(hwnd: Handle) {
         let gap = (7_i32.saturating_mul(dpi) / 96).max(5);
         let mut x = (7_i32.saturating_mul(dpi) / 96).max(5);
         let y = ((rect.bottom - rect.top - icon_size) / 2).max(0);
-        for item in &items {
+        for (index, item) in items.iter().enumerate() {
             let color = item_color(*item);
             let icon_width = icon_width_at_96_dpi(item.kind).saturating_mul(dpi) / 96;
+            let label_width = (45_i32.saturating_mul(dpi) / 96).max(38);
+            let item_width = icon_width + gap + label_width + gap + 3;
+            let remaining = items.len() - index;
+            let overflow_width = (38_i32.saturating_mul(dpi) / 96).max(32);
+            if x + item_width > rect.right
+                || (remaining > 1 && x + item_width + overflow_width > rect.right)
+            {
+                let overflow = wide(&format!("+{remaining}"));
+                let mut overflow_rect = Rect {
+                    left: x,
+                    top: 0,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                };
+                SetTextColor(device_context, SECONDARY_TEXT_COLOR);
+                DrawTextW(
+                    device_context,
+                    overflow.as_ptr(),
+                    -1,
+                    &mut overflow_rect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                break;
+            }
+
             draw_device_icon(device_context, *item, x, y, icon_width, icon_size, color);
             let label = item
                 .percentage
                 .map_or_else(|| "?".to_string(), |value| format!("{value}%"));
-            let label_width = (45_i32.saturating_mul(dpi) / 96).max(38);
             let mut label_rect = Rect {
                 left: x + icon_width + gap,
                 top: 0,
@@ -1482,7 +1822,7 @@ unsafe fn paint_taskbar_widget(hwnd: Handle) {
                 &mut label_rect,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
-            x += icon_width + gap + label_width + gap + 3;
+            x += item_width;
         }
     }
     if previous_font != 0 {
@@ -1537,22 +1877,21 @@ unsafe fn draw_device_icon(
     };
     match item.kind {
         DeviceKind::Mouse => {
+            let x0 = left + width / 5;
+            let x1 = left + width * 4 / 5;
+            // RoundRect excludes the right edge. Center on the painted pixels.
+            let wheel = x0 + (x1 - x0 - 1) / 2;
             RoundRect(
                 device_context,
-                left + width / 5,
+                x0,
                 top,
-                left + width * 4 / 5,
+                x1,
                 top + height,
                 width / 2,
                 width / 2,
             );
-            MoveToEx(
-                device_context,
-                left + width / 2,
-                top + height / 6,
-                null_mut(),
-            );
-            LineTo(device_context, left + width / 2, top + height / 3);
+            MoveToEx(device_context, wheel, top + height / 6, null_mut());
+            LineTo(device_context, wheel, top + height / 3);
         }
         DeviceKind::Keyboard => {
             RoundRect(

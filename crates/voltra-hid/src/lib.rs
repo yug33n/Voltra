@@ -5,6 +5,10 @@ mod drivers;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HidCollection {
     pub path: String,
+    /// SetupAPI parent instance. Bluetooth HID interface paths often omit
+    /// the address, while the parent `BTHLE`/`BTHENUM` instance still carries
+    /// it and exposes the live connection state.
+    pub instance_id: Option<String>,
     pub vendor_id: u16,
     pub product_id: u16,
     pub interface_number: Option<u8>,
@@ -67,11 +71,43 @@ pub fn parse_interface_number(path: &str) -> Option<u8> {
     u8::from_str_radix(lower.get(start..start + 2)?, 16).ok()
 }
 
+/// Extracts the stable Bluetooth address embedded in Windows HID paths.
+///
+/// Windows exposes the same Bluetooth peripheral through HID and GATT
+/// interfaces. Using the address here lets the platform layer merge those
+/// records into one physical device instead of showing two battery cards.
+pub fn parse_bluetooth_address(path: &str) -> Option<u64> {
+    let lower = path.to_ascii_lowercase();
+    let start = lower
+        .find("dev_")
+        .map(|index| index + 4)
+        .or_else(|| lower.find("bluetoothdevice_").map(|index| index + 16))?;
+    let tail = &lower[start..];
+    let mut offset = 0;
+    while offset < tail.len() {
+        let character = tail[offset..].chars().next()?;
+        if !character.is_ascii_hexdigit() {
+            offset += character.len_utf8();
+            continue;
+        }
+        let end = tail[offset..]
+            .char_indices()
+            .find_map(|(relative, value)| (!value.is_ascii_hexdigit()).then_some(offset + relative))
+            .unwrap_or(tail.len());
+        if end - offset >= 12 {
+            return u64::from_str_radix(&tail[offset..offset + 12], 16).ok();
+        }
+        offset = end;
+    }
+    None
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code, unsafe_op_in_unsafe_fn)]
 mod windows_backend {
     use super::{
-        HidCollection, HidError, HidProvider, drivers, parse_interface_number, parse_vid_pid,
+        HidCollection, HidError, HidProvider, drivers, parse_bluetooth_address,
+        parse_interface_number, parse_vid_pid,
     };
     use std::{
         collections::BTreeSet,
@@ -81,6 +117,7 @@ mod windows_backend {
         thread,
         time::{Duration, SystemTime},
     };
+    use voltra_bluetooth::is_bluetooth_device_connected;
     use voltra_core::{
         BatteryLevel, BatteryState, ConnectionState, ConnectionType, Device, DeviceId, DeviceKind,
     };
@@ -113,6 +150,13 @@ mod windows_backend {
         cb_size: u32,
         guid: Guid,
         flags: u32,
+        reserved: usize,
+    }
+    #[repr(C)]
+    struct DeviceInfoData {
+        cb_size: u32,
+        class_guid: Guid,
+        device_instance: u32,
         reserved: usize,
     }
     #[repr(C)]
@@ -199,7 +243,14 @@ mod windows_backend {
             detail: *mut c_void,
             size: u32,
             required: *mut u32,
-            devinfo: *mut c_void,
+            devinfo: *mut DeviceInfoData,
+        ) -> Bool;
+        fn SetupDiGetDeviceInstanceIdW(
+            info: Handle,
+            device_info: *const DeviceInfoData,
+            instance_id: *mut u16,
+            instance_id_size: u32,
+            required_size: *mut u32,
         ) -> Bool;
         fn SetupDiDestroyDeviceInfoList(info: Handle) -> Bool;
     }
@@ -266,6 +317,9 @@ mod windows_backend {
             let mut claimed = BTreeSet::new();
 
             for collection in &collections {
+                if !is_live_collection(collection) {
+                    continue;
+                }
                 let identity = (collection.vendor_id, collection.product_id);
                 if claimed.contains(&identity) {
                     continue;
@@ -277,6 +331,9 @@ mod windows_backend {
             }
 
             for collection in &collections {
+                if !is_live_collection(collection) {
+                    continue;
+                }
                 if claimed.contains(&(collection.vendor_id, collection.product_id)) {
                     continue;
                 }
@@ -287,6 +344,45 @@ mod windows_backend {
 
             Ok(devices)
         }
+    }
+
+    fn is_live_collection(collection: &HidCollection) -> bool {
+        let lower = collection.path.to_ascii_lowercase();
+        // HID interface paths do not always contain the Bluetooth address.
+        // The SetupAPI parent instance is authoritative when available.
+        let instance = collection.instance_id.as_deref();
+        let instance_lower = instance.unwrap_or_default().to_ascii_lowercase();
+        let bluetooth_path = lower.contains("bthle")
+            || lower.contains("bthenum")
+            || lower.contains("bluetoothdevice")
+            || instance_lower.starts_with("bthle\\")
+            || instance_lower.starts_with("bthenum\\")
+            || instance_lower.contains("bluetooth");
+        if bluetooth_path
+            || parse_bluetooth_address(&collection.path).is_some()
+            || parse_bluetooth_address(instance.unwrap_or_default()).is_some()
+        {
+            let state_path = instance.unwrap_or(&collection.path);
+            return is_bluetooth_device_connected(state_path) == Some(true);
+        }
+        true
+    }
+
+    unsafe fn read_instance_id(info: Handle, item: &DeviceInfoData) -> Option<String> {
+        let mut buffer = [0u16; 512];
+        let mut required = 0;
+        if SetupDiGetDeviceInstanceIdW(
+            info,
+            item,
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            &mut required,
+        ) == 0
+        {
+            return None;
+        }
+        let length = buffer.iter().position(|value| *value == 0)?;
+        Some(String::from_utf16_lossy(&buffer[..length]))
     }
 
     unsafe fn enumerate_windows() -> Result<Vec<HidCollection>, HidError> {
@@ -316,6 +412,12 @@ mod windows_backend {
             }
             let mut buffer = vec![0u8; required as usize];
             let detail = buffer.as_mut_ptr() as *mut c_void;
+            let mut device_info = DeviceInfoData {
+                cb_size: size_of::<DeviceInfoData>() as u32,
+                class_guid: zeroed(),
+                device_instance: 0,
+                reserved: 0,
+            };
             // SetupAPI expects the structure size used by the native ABI.
             *(buffer.as_mut_ptr() as *mut u32) = if size_of::<usize>() == 8 { 8 } else { 6 };
             if SetupDiGetDeviceInterfaceDetailW(
@@ -324,7 +426,7 @@ mod windows_backend {
                 detail,
                 required,
                 null_mut(),
-                null_mut(),
+                &mut device_info,
             ) == 0
             {
                 continue;
@@ -335,6 +437,7 @@ mod windows_backend {
                 len += 1;
             }
             let path = String::from_utf16_lossy(std::slice::from_raw_parts(path_ptr, len));
+            let instance_id = read_instance_id(info, &device_info);
             let interface_number = parse_interface_number(&path);
             let parsed_identity = parse_vid_pid(&path);
             let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
@@ -354,6 +457,7 @@ mod windows_backend {
                 if let Some((vendor_id, product_id)) = parsed_identity {
                     result.push(HidCollection {
                         path,
+                        instance_id,
                         vendor_id,
                         product_id,
                         interface_number,
@@ -386,6 +490,7 @@ mod windows_backend {
                 parse_vid_pid(&path).unwrap_or((attrs.vendor, attrs.product));
             result.push(HidCollection {
                 path,
+                instance_id,
                 vendor_id,
                 product_id,
                 interface_number,
@@ -458,12 +563,30 @@ mod windows_backend {
         } else {
             "AJAZZ Wireless Mouse"
         };
+        let bluetooth_address = collection
+            .instance_id
+            .as_deref()
+            .and_then(parse_bluetooth_address)
+            .or_else(|| parse_bluetooth_address(&collection.path));
+        let (id, connection) = bluetooth_address
+            .map(|address| {
+                (
+                    DeviceId(format!("bluetooth:{address:012x}")),
+                    ConnectionType::BluetoothLe,
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    DeviceId(format!(
+                        "ajazz:{:04x}:{:04x}",
+                        collection.vendor_id, collection.product_id
+                    )),
+                    ConnectionType::Wireless24Ghz,
+                )
+            });
 
         Some(Device {
-            id: DeviceId(format!(
-                "ajazz:{:04x}:{:04x}",
-                collection.vendor_id, collection.product_id
-            )),
+            id,
             name: name.into(),
             custom_name: None,
             manufacturer: Some("AJAZZ".into()),
@@ -472,7 +595,7 @@ mod windows_backend {
                 collection.vendor_id, collection.product_id
             )),
             kind: DeviceKind::Mouse,
-            connection: ConnectionType::Wireless24Ghz,
+            connection,
             battery: BatteryState {
                 level: BatteryLevel::Percentage(percentage),
                 charging: false,
@@ -615,22 +738,41 @@ mod windows_backend {
             .map(|value| format!(":{value:02x}"))
             .unwrap_or_default();
 
+        let bluetooth_address = collection
+            .instance_id
+            .as_deref()
+            .and_then(parse_bluetooth_address)
+            .or_else(|| parse_bluetooth_address(&collection.path));
+        let (id, connection) = bluetooth_address
+            .map(|address| {
+                (
+                    DeviceId(format!("bluetooth:{address:012x}")),
+                    ConnectionType::BluetoothLe,
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    DeviceId(format!(
+                        "hid:{:04x}:{:04x}{interface}",
+                        collection.vendor_id, collection.product_id
+                    )),
+                    ConnectionType::Usb,
+                )
+            });
+
         let kind = if (collection.vendor_id, collection.product_id) == (0x3151, 0x402c) {
             DeviceKind::Mouse
         } else {
             DeviceKind::Other
         };
         Some(Device {
-            id: DeviceId(format!(
-                "hid:{:04x}:{:04x}{interface}",
-                collection.vendor_id, collection.product_id
-            )),
+            id,
             name: format!("HID Device {}", collection.hardware_id()),
             custom_name: None,
             manufacturer: None,
             model: Some(collection.hardware_id()),
             kind,
-            connection: ConnectionType::Usb,
+            connection,
             battery: BatteryState {
                 level: BatteryLevel::Percentage(percentage),
                 charging: false,
@@ -725,6 +867,18 @@ mod tests {
         let p = r#"\\?\hid#{service}_dev_vid&023151_pid&402c_rev&0300&col06#{guid}"#;
         assert_eq!(parse_vid_pid(p), Some((0x3151, 0x402c)));
     }
+
+    #[test]
+    fn parses_bluetooth_address_from_hid_path() {
+        let p = r#"\\?\hid#{service}_dev_f4ee253fb08f&col06#{guid}"#;
+        assert_eq!(parse_bluetooth_address(p), Some(0xf4ee253fb08f));
+    }
+
+    #[test]
+    fn parses_bluetooth_address_from_gatt_hid_path() {
+        let p = r#"\\?\BTHLEDevice#{service}_Dev_VID&023151_PID&402c_REV&0300_f4ee253fb08f#{guid}"#;
+        assert_eq!(parse_bluetooth_address(p), Some(0xf4ee253fb08f));
+    }
     #[test]
     fn rejects_incomplete_identity() {
         assert_eq!(parse_vid_pid("hid#vid_1234"), None);
@@ -735,6 +889,7 @@ mod tests {
     fn vendor_defined_usage_is_detected() {
         let c = HidCollection {
             path: "test".into(),
+            instance_id: None,
             vendor_id: 1,
             product_id: 2,
             interface_number: None,

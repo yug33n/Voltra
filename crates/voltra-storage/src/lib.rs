@@ -16,10 +16,10 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: 2,
             start_with_windows: false,
             display_mode: "taskbar".into(),
-            poll_interval_seconds: 60,
+            poll_interval_seconds: 30,
             record_history: false,
             show_taskbar_widget: true,
             charging_highlight: true,
@@ -60,6 +60,12 @@ impl AppSettings {
                     settings.charging_highlight = parse_bool(value, settings.charging_highlight)
                 }
                 _ => {}
+            }
+        }
+        if settings.schema_version < 2 {
+            settings.schema_version = 2;
+            if settings.poll_interval_seconds == 60 {
+                settings.poll_interval_seconds = 30;
             }
         }
         settings
@@ -110,7 +116,8 @@ mod tests {
     #[test]
     fn defaults_are_safe_and_lazy() {
         let settings = AppSettings::default();
-        assert_eq!(settings.schema_version, 1);
+        assert_eq!(settings.schema_version, 2);
+        assert_eq!(settings.poll_interval_seconds, 30);
         assert!(!settings.record_history);
         assert!(!settings.start_with_windows);
         assert!(settings.show_taskbar_widget);

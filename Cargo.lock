@@ -29,6 +29,7 @@ version = "0.1.0"
 name = "voltra-hid"
 version = "0.1.0"
 dependencies = [
+ "voltra-bluetooth",
  "voltra-core",
  "voltra-platform",
 ]
