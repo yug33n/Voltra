@@ -2,6 +2,13 @@
 
 ![Voltra](docs/voltra.svg)
 
+![Built with Rust](https://img.shields.io/badge/Built_with-Rust-FFAA54?style=flat-square&logo=rust&logoColor=white)
+![Observed RAM usage](https://img.shields.io/badge/Observed_RAM-~3_MB-FFD34E?style=flat-square)
+
+**A lightweight Windows taskbar app built with Rust.**
+
+Voltra used about **3 MB of RAM** when measured on the developer's PC. Memory use can vary by system and connected devices.
+
 [![Download ZIP](https://img.shields.io/badge/Download_ZIP-FFD34E?style=for-the-badge&logoColor=black)](https://github.com/yug33n/Voltra/releases/download/v0.1.0/Voltra-0.1.0-windows-x64.zip)
 [![Download RAR](https://img.shields.io/badge/Download_RAR-303442?style=for-the-badge)](https://github.com/yug33n/Voltra/releases/download/v0.1.0/Voltra-0.1.0-windows-x64.rar)
 
