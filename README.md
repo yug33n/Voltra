@@ -77,4 +77,4 @@ The executable is written to `target\release\voltra-app.exe`.
 
 ## License
 
-Voltra is released under [GPL-3.0-or-later](LICENSE). Third-party licenses and attribution notices are available in [Third-Party Notices].
+Voltra is released under [GPL-3.0-or-later](LICENSE). Copyright and project attribution are included at the top of the license file.

@@ -1,3 +1,12 @@
+Voltra
+Copyright (C) 2026 Dmitry (yug33n)
+Repository: https://github.com/yug33n/Voltra
+
+This project includes device protocol code adapted from BatteryHub:
+https://github.com/ekmope/BatteryHub
+
+The GNU GPL text below is preserved as the license text for this distribution.
+
                     GNU GENERAL PUBLIC LICENSE
                        Version 3, 29 June 2007
 
