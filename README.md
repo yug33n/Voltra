@@ -16,6 +16,14 @@ Voltra used about **3 MB of RAM** when measured on the developer's PC. Memory us
 
 </div>
 
+## Project
+
+Voltra is an independent open-source project created and maintained by **Dmitry**.
+
+- **Repository:** [github.com/yug33n/Voltra](https://github.com/yug33n/Voltra)
+- **Author:** [github.com/yug33n](https://github.com/yug33n)
+- **Issues and questions:** [open an issue](https://github.com/yug33n/Voltra/issues) or contact the author through GitHub
+
 ## Battery levels at a glance
 
 Voltra shows the battery levels of your wireless devices next to the Windows system tray. Each device has its own icon and percentage. Click the widget to see device names and battery levels together.
@@ -48,6 +56,14 @@ Settings are stored in `%APPDATA%\Voltra\settings.conf`. If you move the executa
 
 Voltra reads battery data over Bluetooth, Bluetooth LE and supported USB wireless receivers. Support depends on the device model, firmware and connection type. A connected headset may work for audio without reporting its battery level. In that case, Voltra shows `?` in the widget and `unknown` in the list.
 
+## Performance
+
+Voltra is written in Rust and designed to stay lightweight while running in the background. In one measurement on the developer's PC, the application used about **3 MB of RAM**. Actual memory use can vary depending on Windows, connected devices and the selected refresh interval.
+
+## Privacy
+
+Voltra works locally on your computer. It does not require an account, collect analytics or send connected-device information to external services. Device data is used only to update the local taskbar widget and device list.
+
 ## Build from source
 
 Use stable Rust with the x64 MSVC toolchain, Visual Studio C++ Build Tools and the Windows SDK.
@@ -59,6 +75,6 @@ cargo test --workspace
 
 The executable is written to `target\release\voltra-app.exe`.
 
-## License and credits
+## License
 
-Voltra is released under [GPL-3.0-or-later](LICENSE). The device protocols in `crates/voltra-bluetooth/device_protocols` are adapted from [BatteryHub](https://github.com/ekmope/BatteryHub/tree/b8bfa1b0f9797aa20b06233e3c29b80f5b3d0196). Thanks to the BatteryHub authors and contributors for their work on wireless device support.
+Voltra is released under [GPL-3.0-or-later](LICENSE). Third-party licenses and attribution notices are available in [Third-Party Notices].
