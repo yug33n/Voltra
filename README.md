@@ -18,7 +18,7 @@ Voltra used about **3 MB of RAM** when measured on the developer's PC. Memory us
 
 ## Project
 
-Voltra is an independent open-source project created and maintained by **Dmitry**.
+Voltra is an independent open-source project created and maintained by **yug33n**.
 
 - **Repository:** [github.com/yug33n/Voltra](https://github.com/yug33n/Voltra)
 - **Author:** [github.com/yug33n](https://github.com/yug33n)
