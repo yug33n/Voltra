@@ -106,6 +106,10 @@ const CMD_EXIT: usize = 1003;
 const CMD_TOGGLE_WIDGET: usize = 1004;
 const CMD_TOGGLE_CHARGING: usize = 1005;
 const CMD_SEPARATOR: usize = 1006;
+const CMD_STARTUP: usize = 1007;
+const CMD_INTERVAL: usize = 1008;
+const CMD_SECONDS: usize = 1100;
+const INTERVALS: [u32; 4] = [5, 15, 30, 60];
 
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
@@ -717,8 +721,101 @@ unsafe fn unregister_power_notifications() {
     }
 }
 
+fn settings_snapshot() -> AppSettings {
+    CURRENT_SETTINGS
+        .get()
+        .unwrap()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn set_startup(enabled: bool) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let exe = std::env::current_exe()?;
+    let mut reg = std::process::Command::new(
+        std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| std::io::Error::other("Missing SystemRoot"))?
+            .join("System32\\reg.exe"),
+    );
+    reg.creation_flags(0x08000000).args([
+        if enabled { "add" } else { "delete" },
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+        "/v",
+        "Voltra",
+        "/f",
+    ]);
+    if enabled {
+        let mut path = std::ffi::OsString::from("\"");
+        path.push(exe);
+        path.push("\"");
+        reg.args(["/t", "REG_SZ", "/d"]).arg(path);
+    }
+    if reg.status()?.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("Windows could not change startup."))
+    }
+}
+
+unsafe fn choose_interval(hwnd: Handle) {
+    let menu = CreatePopupMenu();
+    if menu == 0 {
+        return;
+    }
+    let seconds = settings_snapshot().poll_interval_seconds;
+    for (i, value) in INTERVALS.iter().enumerate() {
+        let flags = MF_OWNERDRAW | if seconds == *value { MF_CHECKED } else { 0 };
+        AppendMenuW(menu, flags, CMD_SECONDS + i, null());
+    }
+    let mut cursor = Point { x: 0, y: 0 };
+    GetCursorPos(&mut cursor);
+    SetForegroundWindow(hwnd);
+    let choice = TrackPopupMenu(
+        menu,
+        TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
+        cursor.x,
+        cursor.y,
+        0,
+        hwnd,
+        null(),
+    ) as usize;
+    DestroyMenu(menu);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    if let Some(&next) = INTERVALS.get(choice.wrapping_sub(CMD_SECONDS))
+        && next != seconds
+    {
+        if SetTimer(hwnd, TIMER_ID, next * 1000, null()) == 0 {
+            MessageBoxW(
+                hwnd,
+                wide("Could not change refresh interval.").as_ptr(),
+                wide("Voltra").as_ptr(),
+                MB_OK,
+            );
+        } else {
+            update_settings(|s| s.poll_interval_seconds = next);
+        }
+    }
+}
+
 unsafe fn handle_command(hwnd: Handle, command: usize) {
     match command {
+        CMD_INTERVAL => choose_interval(hwnd),
+        CMD_STARTUP => {
+            let enabled = !settings_snapshot().start_with_windows;
+            match set_startup(enabled) {
+                Ok(()) => update_settings(|s| s.start_with_windows = enabled),
+                Err(e) => {
+                    MessageBoxW(
+                        hwnd,
+                        wide(&e.to_string()).as_ptr(),
+                        wide("Voltra").as_ptr(),
+                        MB_OK,
+                    );
+                }
+            }
+        }
         CMD_OPEN => show_summary(hwnd),
         CMD_REFRESH => {
             refresh_snapshot(hwnd);
@@ -775,7 +872,18 @@ fn update_settings(update: impl FnOnce(&mut AppSettings)) {
     };
     let mut settings = state.lock().unwrap_or_else(|error| error.into_inner());
     update(&mut settings);
-    let _ = settings.save();
+    let result = settings.save();
+    drop(settings);
+    if let Err(e) = result {
+        unsafe {
+            MessageBoxW(
+                APP_WINDOW.load(Ordering::Relaxed),
+                wide(&format!("Could not save settings. {e}")).as_ptr(),
+                wide("Voltra").as_ptr(),
+                MB_OK,
+            );
+        }
+    }
 }
 
 unsafe fn refresh_snapshot(hwnd: Handle) {
@@ -1189,6 +1297,13 @@ unsafe fn show_context_menu(hwnd: Handle) {
     }
     AppendMenuW(menu, MF_OWNERDRAW, CMD_OPEN, null());
     AppendMenuW(menu, MF_OWNERDRAW, CMD_REFRESH, null());
+    AppendMenuW(menu, MF_OWNERDRAW, CMD_INTERVAL, null());
+    let startup = if settings_snapshot().start_with_windows {
+        MF_CHECKED
+    } else {
+        0
+    };
+    AppendMenuW(menu, MF_OWNERDRAW | startup, CMD_STARTUP, null());
     let widget_flags = MF_OWNERDRAW
         | if taskbar_widget_enabled() {
             MF_CHECKED
@@ -1257,7 +1372,20 @@ unsafe fn draw_menu_item(item: &DrawItemStruct) {
         return;
     }
 
+    let dynamic;
     let label = match item.item_id as usize {
+        CMD_STARTUP => "Start with Windows",
+        CMD_INTERVAL => {
+            dynamic = format!(
+                "Refresh interval   {} s…",
+                settings_snapshot().poll_interval_seconds
+            );
+            &dynamic
+        }
+        id if INTERVALS.get(id.wrapping_sub(CMD_SECONDS)).is_some() => {
+            dynamic = format!("{} seconds", INTERVALS[id - CMD_SECONDS]);
+            &dynamic
+        }
         CMD_OPEN => "Open",
         CMD_REFRESH => "Refresh",
         CMD_TOGGLE_WIDGET => "Show taskbar widget",

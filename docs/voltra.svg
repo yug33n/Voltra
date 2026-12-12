@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="230" viewBox="0 0 960 230">
+<title>Voltra — Wireless battery levels on your taskbar</title>
+<defs><linearGradient id="bg" x2="1" y2=".5"><stop stop-color="#11131b"/><stop offset="1" stop-color="#323540"/></linearGradient></defs>
+<rect width="960" height="230" rx="22" fill="url(#bg)"/>
+<path d="M56 68h28l30 75 30-75h28l-44 100h-28z" fill="#ffd34e"/>
+<g font-family="Segoe UI,Arial,sans-serif" fill="white">
+<text x="202" y="115" font-weight="700" font-size="68">Voltra</text>
+<text x="205" y="157" font-size="21" fill="#d3d6e0">Wireless battery levels on your taskbar</text>
+<rect x="630" y="79" width="288" height="72" rx="16" fill="#14161d"/>
+<g stroke="white" fill="none" stroke-width="3" stroke-linecap="round">
+<rect x="657" y="98" width="21" height="34" rx="10"/><path d="M667.5 104v6M779 118v-4a16 16 0 0 1 32 0v4M779 118h7v11h-3q-4 0-4-4zM811 118h-7v11h3q4 0 4-4zM885 118l7-7 7 7"/>
+</g><g font-size="23"><text x="691" y="123">89%</text><text x="823" y="123">62%</text></g></g></svg>

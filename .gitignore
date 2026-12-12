@@ -1,5 +1,9 @@
 /target/
-/docs/
+/docs/*
+!/docs/voltra.svg
+!/docs/release-v0.1.0.md
+/Voltra-*-windows-x64.zip
+/Voltra-*-windows-x64.rar
 /THIRD_PARTY_NOTICES.md
 
 # Local build and IDE files
